@@ -87,6 +87,18 @@ With the resync, on the same branch (after 0.6.0, from forum reports):
   playing as HDR10 (yblod-engine/vk/README.md, "After 0.6.0").
 - kodi-9969: an HDR10+ video that plays as Dolby Vision starts with one
   HDMI mode change, as a Dolby Vision video does, instead of two.
+- mesa-9900 to mesa-9903 (yblod/patches/mesa, new): four commits of
+  Mesa's main branch for iris (96f6be46e824, edfc63e7283f, a2dd41eb6fde,
+  c6351feafe91), marked for the 26.3 branch but not in 26.3.2. Since
+  26.3 a render buffer made by gbm_bo_create() without a modifier list
+  can get the 64 KB Ys tiling, which has no DRM modifier, and
+  gbm_bo_get_modifier() returns an uninitialised value. The Dolby
+  Vision window shares its GUI raster with the engine through such a
+  buffer: the EGL import failed ("Private native GUI raster: no shared
+  buffer", in 0.6.0's check record as finding 6, cause unknown then)
+  and the engine copied the raster for every frame that showed the GUI.
+  With the patches the buffer is Y-tiled again (modifier
+  0x100000000000002, as with Mesa 26.2). Drop them when Mesa has them.
 
 Also changed: footprint.sh's default base is a47a24cc; the records of
 the last resync and of the kernel's move to 7.4-rc3 are in history/.
@@ -103,7 +115,7 @@ PROJECT=Generic DEVICE=Generic ARCH=x86_64):
 - Kodi: each of the 32 patch files, applied with --fuzz=0 to the tree
   of the rebased commit before it, gives that commit's tree.
 - yblod/tools/link-patches.sh: patch links OK.
-- footprint.sh lists 65 paths; the recipes it names as modified are
-  kodi, the mediacenter meta package, the OpenGLES options and the
-  kernel configuration.
+- footprint.sh lists 69 paths (the four Mesa patches among them); the
+  recipes it names as modified are kodi, the mediacenter meta package,
+  the OpenGLES options and the kernel configuration.
 - tools/pkgcheck kodi linux: clean.
