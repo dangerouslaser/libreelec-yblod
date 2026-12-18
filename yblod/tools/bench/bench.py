@@ -633,7 +633,9 @@ def snapshot(raw, n):
     snap["temp"] = {}
     for line in read(f"{raw}/{n}.temp", "").splitlines():
         f = line.rsplit(" ", 1)
-        snap["temp"][f[0]] = int(f[1]) / 1000
+        # A zone can have no reading (iwlwifi with the interface down).
+        if len(f) == 2 and f[1].isdigit():
+            snap["temp"][f[0]] = int(f[1]) / 1000
     return snap
 
 

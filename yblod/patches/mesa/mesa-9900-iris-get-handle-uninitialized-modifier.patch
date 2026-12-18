@@ -1,0 +1,43 @@
+From 96f6be46e824cbff77e85e3fc36d416ca9fcf0c9 Mon Sep 17 00:00:00 2001
+From: Piero-93 <biagini93@ik.me>
+Date: Tue, 1 Dec 2026 15:09:28 +0100
+Subject: [PATCH] iris: don't use an uninitialized modifier in get_handle
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+iris_resource_get_handle() ignores the return value of
+iris_resource_get_param(PIPE_RESOURCE_PARAM_MODIFIER). When the resource
+has no DRM modifier (no mod_info and a tiling without a modifier, such as
+Ys), get_param fails and whandle->modifier gets an uninitialized value.
+dri2_query_image() then reports success for the modifier attributes and
+gbm_bo_get_modifier() returns garbage instead of DRM_FORMAT_MOD_INVALID.
+
+Initialize the modifier to DRM_FORMAT_MOD_INVALID so it stays defined
+when get_param fails.
+
+Closes: https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17088
+Backport-to: 26.3
+Generated-by: LLM
+Reviewed-by: Tapani Pälli <tapani.palli@intel.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46964>
+---
+ src/gallium/drivers/iris/iris_resource.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/iris/iris_resource.c b/src/gallium/drivers/iris/iris_resource.c
+index 57de3f8bcbbe..b46daefd8298 100644
+--- a/src/gallium/drivers/iris/iris_resource.c
++++ b/src/gallium/drivers/iris/iris_resource.c
+@@ -1980,7 +1980,7 @@ iris_resource_get_handle(struct pipe_screen *pscreen,
+    iris_resource_get_param(pscreen, ctx, resource, whandle->plane, 0, 0,
+                            PIPE_RESOURCE_PARAM_OFFSET, usage, &offset);
+ 
+-   uint64_t modifier;
++   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
+    iris_resource_get_param(pscreen, ctx, resource, whandle->plane, 0, 0,
+                            PIPE_RESOURCE_PARAM_MODIFIER, usage, &modifier);
+ 
+-- 
+GitLab
+

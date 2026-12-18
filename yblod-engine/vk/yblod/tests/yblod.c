@@ -282,6 +282,41 @@ static void to_dovi(void)
     s.num_windows = 2;
     assert(yb_hdr10plus_to_dovi(&s, sizeof(s), &st, NULL, buf, sizeof(buf), &size, &info) == -2);
     s.num_windows = 1;
+    /* no MaxSCL (videos whose distribution alone describes them): the
+     * highest percentile is the peak, so the L1 of the picture above, its
+     * max marked as estimated; the input untouched */
+    {
+        AVDynamicHDRPlus bare = s, bare_before;
+        AVHDRPlusColorTransformParams *b = &bare.params[0];
+        for (unsigned i = 0; i < 3; i++)
+            b->maxscl[i] = (AVRational){0, 100000};
+        bare_before = bare;
+        assert(yb_hdr10plus_to_dovi(&bare, sizeof(bare), &st, NULL, buf, sizeof(buf), &size, &info) == 0);
+        assert(!memcmp(&bare, &bare_before, sizeof(bare)));
+        assert(m->num_ext_blocks == 2 && av_dovi_get_ext(m, 0)->l1.max_pq == 3079 &&
+               av_dovi_get_ext(m, 0)->l1.avg_pq == 1738);
+        assert(info.l1_max == 3079 && info.source_fields == 4 && info.estimated_fields == 3);
+        /* an average above that peak describes nothing: the static metadata */
+        b->average_maxrgb = (AVRational){2, 10};
+        assert(yb_hdr10plus_to_dovi(&bare, sizeof(bare), &st, NULL, buf, sizeof(buf), &size, &info) == 0 &&
+               m->num_ext_blocks == 1 && !info.l1_max);
+        /* a picture that measured no light at all (a film's black opening):
+         * the static metadata, L6 alone, instead of -2 */
+        b->average_maxrgb = (AVRational){0, 100000};
+        for (unsigned i = 0; i < 9; i++)
+            b->distribution_maxrgb[i].percentile = (AVRational){0, 100000};
+        assert(yb_hdr10plus_to_dovi(&bare, sizeof(bare), &st, NULL, buf, sizeof(buf), &size, &info) == 0);
+        assert(m->num_ext_blocks == 1 && av_dovi_get_ext(m, 0)->level == 6 &&
+               av_dovi_get_ext(m, 0)->l6.max_luminance == 4000 && av_dovi_get_color(m)->source_max_pq == 3696);
+        assert(!info.l1_max && !info.source_fields && !info.estimated_fields && info.scene_refresh == 1 &&
+               info.source_max_pq == 3696);
+        /* the next picture of the film starts its scene and has its L1 */
+        assert(yb_hdr10plus_to_dovi(&s, sizeof(s), &st, &bare, buf, sizeof(buf), &size, &info) == 0);
+        assert(m->num_ext_blocks == 2 && info.l1_max == 3079 && info.scene_refresh == 1);
+        /* several windows are still not representable */
+        bare.num_windows = 2;
+        assert(yb_hdr10plus_to_dovi(&bare, sizeof(bare), &st, NULL, buf, sizeof(buf), &size, &info) == -2);
+    }
     w->maxscl[0] = (AVRational){1, 3};   /* off the 0.00001 grid */
     assert(yb_hdr10plus_to_dovi(&s, sizeof(s), &st, NULL, buf, sizeof(buf), &size, &info) == -1);
     w->maxscl[0] = (AVRational){1, 10};

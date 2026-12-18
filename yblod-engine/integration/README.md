@@ -1,8 +1,8 @@
 # YBLOD Kodi adapter
 
 The Kodi side of YBLOD's Dolby Vision output is the patch series in
-`yblod-engine/patches/kodi/` (Kodi `22.0rc2-Piers`, linked into
-`projects/Generic/patches/kodi/`), `kodi-9950` to `kodi-9968`; see
+`yblod-engine/patches/kodi/` (Kodi Piers `3a61251b`, linked into
+`projects/Generic/patches/kodi/`), `kodi-9950` to `kodi-9969`; see
 [KODI-PATCHES.md](../../yblod/docs/KODI-PATCHES.md) for what each holds and
 where the older patch numbers below went. Since 0.4.0 it drives one renderer,
 the Vulkan engine (`yblod-engine/vk`). The engine's adapter
@@ -75,7 +75,7 @@ BT.2020 colours and HDR videos take precedence over their entries):
 | `DV_SDR_TARGET` | default | The display (SDR display, kodi-9963): `default` the three above; CroqueMr's CB1 presets `reference` (100 cd/m2, pure 2.4 power, black 0) and `brightroom` (200, 2.2, 0); `custom`. A library without CB1's targets (`dvvk_sdr_flags`), or a custom value out of range, leaves no SDR output (one log line) rather than another display's. |
 | `DV_SDR_CUSTOM_WHITE`, `_GAMMA`, `_BLACK` | 100, 2.4, 0 | The custom display: white 20 to 500 cd/m2, a pure power 1.8 to 2.8, black 0 (a true zero) to 5 cd/m2. |
 | `DV_SDR_BT2020` | 0 | 1: BT.2020 colours where the library has `DVVK_SDR_BT2020`, the connector's `Colorspace` has `BT2020_RGB` and the EDID lists BT.2020 RGB; else BT.709. Each picture's gamut is committed with its `Colorspace`; three refused BT.2020 commits fall back to BT.709 from the next picture. |
-| `DV_SDR_RANGE` | auto | `auto` follows Kodi's "Use limited colour range"; `full`, `limited`. |
+| `DV_SDR_RANGE` | auto | `auto` follows Kodi's "Colour range" as Kodi's own pictures do (limited only where Kodi, not the driver, compresses the range); `full`, `limited`. |
 | `DV_SDR_DITHER` | 1 | 0: rounded codes. |
 
 The upscaler (kodi-9964; the engine's `dvvk_set_scaler`, every output mode,

@@ -38,7 +38,7 @@ on. After merging, run `yblod/tools/link-patches.sh` (it fails on a missing or w
 link, a link without an owner patch, a dangling link and a regular patch file in a folder
 the owner folders feed; `--fix` repairs links) and pass the new LibreELEC commit to
 `footprint.sh` to check the list is still short. The last resync merged
-LibreELEC master `3a98afdd` of 2026-11-14 ([RESYNC-20261118.txt](RESYNC-20261118.txt)),
+LibreELEC master `a47a24cc` of 2026-12-18 ([RESYNC-20261218.txt](RESYNC-20261218.txt)),
 which is `footprint.sh`'s default base.
 
 ## Contributing to CroqueMr's libreelec-CB1

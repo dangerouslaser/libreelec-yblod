@@ -1,0 +1,36 @@
+From edfc63e7283f785c75b67cfe51f5faff9721e2c4 Mon Sep 17 00:00:00 2001
+From: Piero-93 <biagini93@ik.me>
+Date: Wed, 2 Dec 2026 11:04:26 +0100
+Subject: [PATCH] iris: fix the assert for tilings without a modifier
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+assert("no modifier mapped for resource's tiling") asserts a string
+literal, which is always true, so it never fires. Negate it so that,
+with assertions enabled, a bo whose tiling has no modifier (such as
+the Ys case from 26.3) stops here.
+
+Generated-by: LLM
+Reviewed-by: Tapani Pälli <tapani.palli@intel.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46964>
+---
+ src/gallium/drivers/iris/iris_resource.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/iris/iris_resource.c b/src/gallium/drivers/iris/iris_resource.c
+index b46daefd8298..7a61c38ab133 100644
+--- a/src/gallium/drivers/iris/iris_resource.c
++++ b/src/gallium/drivers/iris/iris_resource.c
+@@ -1903,7 +1903,7 @@ iris_resource_get_param(struct pipe_screen *pscreen,
+          case ISL_TILING_X:      *value = I915_FORMAT_MOD_X_TILED; break;
+          case ISL_TILING_LINEAR: *value =  DRM_FORMAT_MOD_LINEAR;  break;
+          default:
+-            assert("no modifier mapped for resource's tiling");
++            assert(!"no modifier mapped for resource's tiling");
+             return false;
+          }
+       }
+-- 
+GitLab
+

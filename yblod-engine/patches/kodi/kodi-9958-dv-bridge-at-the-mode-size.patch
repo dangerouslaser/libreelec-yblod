@@ -340,10 +340,10 @@ index 8670562..4e81c25 100644
    decltype(&dvvk_set_overlay) m_setOverlay{nullptr};
    decltype(&dvvk_submit) m_submit{nullptr};
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index 63b6c84..ed5c61c 100644
+index 8a9f793..eda45b3 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-@@ -628,11 +628,10 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+@@ -648,11 +648,10 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
    }
    m_guiHalf = guiHalf;
  
@@ -355,10 +355,10 @@ index 63b6c84..ed5c61c 100644
 -  const bool share = nativeCoverage && width == 3840 && height == 2160 &&
 -                     !(copy && std::strcmp(copy, "1") == 0) && !m_guiShareFailed;
 +  const bool share = nativeCoverage && !(copy && std::strcmp(copy, "1") == 0) && !m_guiShareFailed;
-   // create or recreate FBO if size changed
+   // create or recreate FBO if size or attachments changed
+   const bool attachDepth = GetEnabledFrontToBackRendering();
    if (!m_guiFbo.IsValid() || m_guiFboWidth != width || m_guiFboHeight != height ||
-       share != (m_guiBo != nullptr))
-@@ -1283,6 +1282,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+@@ -1317,6 +1316,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
      m_dvBridge = std::make_unique<CDVBridgeGLES>();
    if (!m_dvBridge->Initialize())
      return failure("renderer-init");
@@ -366,7 +366,7 @@ index 63b6c84..ed5c61c 100644
    if (!m_dvState.Captured() && !m_dvState.Capture(*drm))
      return failure("drm-state-capture");
    // HDR10 through the tunnel is the tunnel's output with the engine in HDR10.
-@@ -1369,7 +1369,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+@@ -1403,7 +1403,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
    if (m_nativeGuiCoverage)
    {
      if (!m_guiRasterReady || !m_guiFbo.IsValid() ||

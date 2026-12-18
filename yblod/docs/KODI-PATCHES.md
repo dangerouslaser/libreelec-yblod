@@ -1,7 +1,8 @@
 # Kodi patches
 
-YBLOD's Kodi changes are one series of patches on Kodi `22.0rc2-Piers`. The
-files live in two owner folders, `yblod/patches/kodi/` (general fixes) and
+YBLOD's Kodi changes are one series of patches on Kodi Piers `3a61251b`
+(22.0rc2 and 301 commits). The files live in two owner folders,
+`yblod/patches/kodi/` (general fixes) and
 `yblod-engine/patches/kodi/` (Dolby Vision), and are linked into
 `projects/Generic/patches/kodi/` (`yblod/tools/link-patches.sh --fix`), where
 LibreELEC applies them after `packages/mediacenter/kodi/patches/*.patch`, in
@@ -56,6 +57,7 @@ A new patch takes the next free number in its range.
 | `yblod-engine/patches/kodi/kodi-9966-dv-hdr10-rendering-reference.patch` | Dolby Vision: HDR10 Rendering Reference (the HDR10 output mapped to a display the user describes), strings 45171 to 45188 | +338 / -5 |
 | `yblod-engine/patches/kodi/kodi-9967-dv-output-restarts-reconfigure-the-renderer.patch` | Dolby Vision: a restart for another output (the video OSD's choice, an output refused while playing, the engine not starting or refusing the pictures) configures the renderer again, so the window begins the new output | +42 / -8 |
 | `yblod-engine/patches/kodi/kodi-9968-dv-gui-raster-share-failure-step.patch` | Dolby Vision: the GUI raster sharing warning names the step that failed and its value (logging only) | +57 / -7 |
+| `yblod-engine/patches/kodi/kodi-9969-dv-hdr10plus-one-mode-change.patch` | Dolby Vision: an HDR10+ video that plays as Dolby Vision starts with one HDMI mode change (the demuxer finds HDR10+ in the first video packet, the player then starts the video as a Dolby Vision one) | +180 / -1 |
 | `yblod/patches/kodi/kodi-9990-variable-refresh-rate.patch` | windowing: variable refresh rate (FreeSync) for refresh rate changes | +251 / -2 |
 
 The patches up to `kodi-9957` and `kodi-9990` add the 10538 lines and remove
@@ -68,7 +70,7 @@ written without touching the earlier files. `kodi-9909` and `kodi-9958` to
 ([OUTPUT-MODES.md](../../yblod-engine/docs/intel-dv/OUTPUT-MODES.md#convert-to-sdr)),
 9961 and 9962 a refused title and the video OSD's output choice, which
 took effect only with kodi-9967. `kodi-9910` and `kodi-9963` to `kodi-9968`
-came after 0.5.1.
+came after 0.5.1, `kodi-9969` after 0.6.0.
 
 The three Dolby Vision patches of the SDR output change lines that 9950 to
 9957 added (132 of them); with them and 9909 the series was +11205 / -110

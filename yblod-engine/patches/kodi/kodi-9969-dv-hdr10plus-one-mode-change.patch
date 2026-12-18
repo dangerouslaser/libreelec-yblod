@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dev <dev@localhost>
+Date: Fri, 18 Dec 2026 13:24:49 -0500
+Subject: [PATCH] Dolby Vision: one mode change at the start of a converted
+ HDR10+ video
+
+An HDR10+ video converted to Dolby Vision (dvbridge.hdr10plussources)
+took several seconds longer to start than a Dolby Vision one. HDR10+ is
+in the pictures, not in the stream's description, so when the player
+opened the stream it did not know the video would use the Dolby Vision
+output: the refresh change was committed as an ordinary video's (HDR10
+signal), and the first converted picture then began the Dolby Vision
+output, a second HDMI change half a second after the first. Kodi was
+ready within about a second either way; the TV had to lock twice.
+
+The demuxer now reads the first video packet when it opens a file whose
+video is HEVC HDR10 without Dolby Vision, on the terms the decoder
+converts on (the setting, the Dolby Vision output, the engine's
+converter), and looks for an HDR10+ SEI message or the container's copy
+of it. The packets read are kept and handed out by the next reads in
+order; a seek or flush drops them as it drops FFmpeg's own. The stream
+information carries the finding, and the player then switches the
+refresh rate as it does for a Dolby Vision stream, so the Dolby Vision
+signal is established with that one mode change.
+
+A video predicted wrongly (its first picture's HDR10+ is not
+representable) plays as HDR10 as before: its first picture ends the
+output that was begun. Inputs with menus are left alone.
+---
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |   5 +
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h |   2 +
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 144 ++++++++++++++++++
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |  11 ++
+ xbmc/cores/VideoPlayer/DVDStreamInfo.cpp      |   3 +
+ xbmc/cores/VideoPlayer/DVDStreamInfo.h        |   1 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   2 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  13 ++
+ 8 files changed, 180 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 8311968..e4fe7aa 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -16,6 +16,11 @@ constexpr bool Eligible(bool standardDVDisplay, bool transportAvailable,
+ 
+ bool WantsNativeOutput(const CDVDStreamInfo& stream);
+ bool WantsNativeOutput(const VideoPicture* picture);
++// HDR10+ videos play as Dolby Vision here: the setting, the Dolby Vision output and the
++// engine's converter (the decoder's terms for it).
++bool ConvertsHDR10Plus();
++// The stream is an HDR10+ one that will play as Dolby Vision: it starts as one that has it.
++bool ExpectsHDR10PlusOutput(const CDVDStreamInfo& stream);
+ 
+ // VideoPicture::doviPlain: the picture's metadata was made for a video without Dolby Vision
+ // that the SDR output shows (HDR10 or HDR10+, whose codes are PQ; or HLG).
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+index 7207c70..93d9332 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+@@ -181,6 +181,8 @@ public:
+   AVDOVIDecoderConfigurationRecord dovi{};
+ #ifdef HAVE_DVBRIDGE
+   FFmpegExtraData doviELConfig;
++  // The stream's first picture carries HDR10+ (looked for where it would play as Dolby Vision).
++  bool hdr10Plus{false};
+ #endif
+ };
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 63ada73..aca9cdc 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -12,6 +12,7 @@
+ #ifdef HAVE_DVBRIDGE
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++#include "utils/HevcSei.h"
+ extern "C"
+ {
+ #include "dvbridge_fel_seek.h"
+@@ -727,14 +728,143 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool
+       return false;
+     m_pFormatContext->duration = duration;
+   }
++#ifdef HAVE_DVBRIDGE
++  else if (!fileinfo)
++    ProbeHDR10Plus();
++#endif
++
++  return true;
++}
++
++#ifdef HAVE_DVBRIDGE
++namespace
++{
++// The HEVC access unit carries HDR10+: the container's copy of it, or a ST 2094-40 SEI message.
++bool CarriesHDR10Plus(const AVPacket& pkt, const AVCodecParameters& par)
++{
++  if (av_packet_get_side_data(&pkt, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, nullptr))
++    return true;
++  const auto sei = [](const uint8_t* nal, size_t size) {
++    while (size && !nal[size - 1])
++      --size;
++    if (size < 3 || ((nal[0] >> 1) & 0x3f) != 39) // SEI_PREFIX
++      return false;
++    std::vector<uint8_t> buf;
++    const auto messages = CHevcSei::ParseSeiRbspUnclearedEmulation(nal, size, buf);
++    return CHevcSei::FindHdr10PlusSeiMessage(buf, messages).has_value();
++  };
++  const uint8_t* data = pkt.data;
++  const size_t size = pkt.size;
++  const uint8_t* extra = par.extradata;
++  // As FFmpeg tells them apart: hvcC extradata means NAL units with a length before each.
++  if (par.extradata_size >= 23 && (extra[0] || extra[1] || extra[2] > 1))
++  {
++    const size_t lengthSize = (extra[21] & 3) + 1;
++    for (size_t pos = 0; pos + lengthSize <= size;)
++    {
++      size_t length = 0;
++      for (size_t i = 0; i < lengthSize; ++i)
++        length = length << 8 | data[pos++];
++      if (length > size - pos)
++        break;
++      if (sei(data + pos, length))
++        return true;
++      pos += length;
++    }
++    return false;
++  }
++  // Annex B: a NAL unit runs from one start code to the next.
++  size_t start = size;
++  for (size_t pos = 0; pos + 3 <= size; ++pos)
++  {
++    if (data[pos] || data[pos + 1] || data[pos + 2] != 1)
++      continue;
++    if (start < size && sei(data + start, pos - start))
++      return true;
++    start = pos + 3;
++    pos += 2;
++  }
++  return start < size && sei(data + start, size - start);
++}
++} // namespace
++
++// HDR10+ is in the pictures, not in the stream's description. Where such a video plays as
++// Dolby Vision, the player has to know when it opens the stream, to start it as it starts a
++// Dolby Vision video (one HDMI change instead of two): so the first video packet is read
++// here, and it and the packets before it are kept for the reads that follow.
++void CDVDDemuxFFmpeg::ProbeHDR10Plus()
++{
++  if (!m_pFormatContext || !DVBRIDGE::ConvertsHDR10Plus() ||
++      std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInput))
++    return;
++  CDemuxStreamVideo* video = nullptr;
++  int index = -1;
++  for (const auto& [id, stream] : m_streams)
++  {
++    if (!stream || stream->type != StreamType::VIDEO)
++      continue;
++    auto* candidate = static_cast<CDemuxStreamVideo*>(stream);
++    if (candidate->codec == AV_CODEC_ID_HEVC &&
++        candidate->hdr_type == StreamHdrType::HDR_TYPE_HDR10 && candidate->dovi.dv_profile == 0)
++    {
++      video = candidate;
++      index = id;
++    }
++    break;
++  }
++  if (!video || index < 0 || index >= static_cast<int>(m_pFormatContext->nb_streams))
++    return;
+ 
++  std::unique_lock lock(m_critSection);
++  for (int packets = 0; packets < 100; ++packets)
++  {
++    AVPacket* pkt = av_packet_alloc();
++    if (!pkt)
++      break;
++    m_timeout.Set(20s);
++    const int result = av_read_frame(m_pFormatContext, pkt);
++    m_timeout.SetInfinite();
++    if (result < 0)
++    {
++      av_packet_free(&pkt);
++      break;
++    }
++    m_prefetched.push_back(pkt);
++    if (pkt->stream_index != index)
++      continue;
++    video->hdr10Plus = CarriesHDR10Plus(*pkt, *m_pFormatContext->streams[index]->codecpar);
++    break;
++  }
++  CLog::Log(LOGINFO, "CDVDDemuxFFmpeg: the first picture of video stream {} {} HDR10+ ({} "
++            "packets read ahead)", index, video->hdr10Plus ? "carries" : "has no",
++            m_prefetched.size());
++}
++
++bool CDVDDemuxFFmpeg::TakePrefetched(AVPacket* pkt)
++{
++  if (m_prefetched.empty())
++    return false;
++  av_packet_move_ref(pkt, m_prefetched.front());
++  av_packet_free(&m_prefetched.front());
++  m_prefetched.pop_front();
+   return true;
+ }
+ 
++void CDVDDemuxFFmpeg::DropPrefetched()
++{
++  for (AVPacket*& pkt : m_prefetched)
++    av_packet_free(&pkt);
++  m_prefetched.clear();
++}
++#endif
++
+ void CDVDDemuxFFmpeg::Dispose()
+ {
+   m_pkt.result = -1;
+   av_packet_unref(&m_pkt.pkt);
++#ifdef HAVE_DVBRIDGE
++  DropPrefetched();
++#endif
+ 
+   if (m_pFormatContext)
+   {
+@@ -781,6 +911,9 @@ void CDVDDemuxFFmpeg::Flush()
+ 
+   m_pkt.result = -1;
+   av_packet_unref(&m_pkt.pkt);
++#ifdef HAVE_DVBRIDGE
++  DropPrefetched();
++#endif
+ 
+   m_displayTime = 0;
+   m_dtsAtDisplayTime = DVD_NOPTS_VALUE;
+@@ -1111,7 +1244,12 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+ 
+         // timeout reads after 100ms
+         m_timeout.Set(20s);
++#ifdef HAVE_DVBRIDGE
++        m_pkt.result =
++            TakePrefetched(&m_pkt.pkt) ? 0 : av_read_frame(m_pFormatContext, &m_pkt.pkt);
++#else
+         m_pkt.result = av_read_frame(m_pFormatContext, &m_pkt.pkt);
++#endif
+         m_timeout.SetInfinite();
+       }
+ 
+@@ -1336,6 +1474,9 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
+ 
+   m_pkt.result = -1;
+   av_packet_unref(&m_pkt.pkt);
++#ifdef HAVE_DVBRIDGE
++  DropPrefetched();
++#endif
+ 
+   CDVDInputStream::IPosTime* ist = m_pInput->GetIPosTime();
+   if (ist)
+@@ -1539,6 +1680,9 @@ bool CDVDDemuxFFmpeg::SeekByte(int64_t pos)
+ 
+   m_pkt.result = -1;
+   av_packet_unref(&m_pkt.pkt);
++#ifdef HAVE_DVBRIDGE
++  DropPrefetched();
++#endif
+ 
+   return (ret >= 0);
+ }
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 541e2e4..371f9c8 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -11,6 +11,9 @@
+ #include "DVDDemux.h"
+ #include "threads/CriticalSection.h"
+ #include "threads/SystemClock.h"
++#ifdef HAVE_DVBRIDGE
++#include <deque>
++#endif
+ #include <map>
+ #include <memory>
+ #include <vector>
+@@ -149,6 +152,14 @@ protected:
+ 
+   StreamHdrType DetermineHdrType(AVStream* pStream);
+ 
++#ifdef HAVE_DVBRIDGE
++  void ProbeHDR10Plus();
++  bool TakePrefetched(AVPacket* pkt);
++  void DropPrefetched();
++  // The packets ProbeHDR10Plus() read at the start of the file, for the next reads in order.
++  std::deque<AVPacket*> m_prefetched;
++#endif
++
+   CCriticalSection m_critSection;
+   std::map<int, CDemuxStream*> m_streams;
+   std::map<int, std::unique_ptr<CDemuxParserFFmpeg>> m_parsers;
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
+index 149666e..5190b63 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
+@@ -71,6 +71,7 @@ void CDVDStreamInfo::Clear()
+   dovi = {};
+ #ifdef HAVE_DVBRIDGE
+   doviELConfig = {};
++  hdr10Plus = false;
+ #endif
+ 
+   channels   = 0;
+@@ -246,6 +247,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
+   dovi = right.dovi;
+ #ifdef HAVE_DVBRIDGE
+   doviELConfig = withextradata ? right.doviELConfig : FFmpegExtraData{};
++  hdr10Plus = right.hdr10Plus;
+ #endif
+ 
+   // AUDIO
+@@ -317,6 +319,7 @@ void CDVDStreamInfo::Assign(const CDemuxStream& right, bool withextradata)
+     dovi = stream->dovi;
+ #ifdef HAVE_DVBRIDGE
+     doviELConfig = withextradata ? stream->doviELConfig : FFmpegExtraData{};
++    hdr10Plus = stream->hdr10Plus;
+ #endif
+   }
+   else if (right.type == StreamType::SUBTITLE)
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.h b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+index 56d7c32..342a666 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+@@ -82,6 +82,7 @@ public:
+   AVDOVIDecoderConfigurationRecord dovi{};
+ #ifdef HAVE_DVBRIDGE
+   FFmpegExtraData doviELConfig;
++  bool hdr10Plus{false};
+ #endif
+ 
+   // Dolby Vision profile 8 compatibility IDs 1 and 4 identify HDR10 and HLG
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 0105af6..de27940 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -4713,7 +4713,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+ 
+       bool nativeDV = false;
+ #ifdef HAVE_DVBRIDGE
+-      nativeDV = DVBRIDGE::WantsNativeOutput(hint);
++      nativeDV = DVBRIDGE::WantsNativeOutput(hint) || DVBRIDGE::ExpectsHDR10PlusOutput(hint);
+ #endif
+       RESOLUTION res = CResolutionUtils::ChooseBestResolution(static_cast<float>(framerate), hint.width, hint.height, !hint.stereo_mode.empty(), nativeDV);
+ #ifdef HAVE_DVBRIDGE
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 15ef647..717614b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -1184,6 +1184,19 @@ bool DVBRIDGE::WantsNativeOutput(const CDVDStreamInfo& stream)
+   return eligible;
+ }
+ 
++bool DVBRIDGE::ConvertsHDR10Plus()
++{
++  return playbackHDR10PlusToDV.load() && DolbyVisionOutput() && DVHDR10PlusToDovi::Available();
++}
++
++bool DVBRIDGE::ExpectsHDR10PlusOutput(const CDVDStreamInfo& stream)
++{
++  return stream.dovi.dv_profile == 0 && stream.hdr10Plus && ConvertsHDR10Plus() &&
++         SourceSizeSupported(stream.width, stream.height, false) &&
++         NativeDVEligible(true, (stream.codecOptions & CODEC_FORCE_SOFTWARE) != 0,
++                          stream.interlaced, !stream.stereo_mode.empty());
++}
++
+ namespace
+ {
+ std::atomic<bool> nativeOutputExpected{false};

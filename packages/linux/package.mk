@@ -16,15 +16,15 @@ PKG_PATCH_DIRS="${LINUX}"
 
 case "${LINUX}" in
   amlogic)
-    PKG_VERSION="7595a62d45ee1a2297eafa5f2ef5d0a45142d84d" # 7.3.4
-    PKG_SHA256="0f1c3ae0e3e1efcd6943156cb37daa53a52bcb3f9fa281eda1a38de1d03dd8b0"
+    PKG_VERSION="0c2bc7e77f8a46125d6da37a048612fe7dd4be24" # 7.4-rc7
+    PKG_SHA256="17bd7796a28fb4e09ff5bd6bb879488801470f21cf386c9ca6efc2548c70c6f2"
     PKG_URL="https://github.com/torvalds/linux/archive/${PKG_VERSION}.tar.gz"
     PKG_SOURCE_NAME="linux-${LINUX}-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="default dvb"
     ;;
   raspberrypi)
-    PKG_VERSION="ef71464298cd2dd89f6d190c08e812296240281e" # 6.18.62
-    PKG_SHA256="8929ed86b09093a04f104c2cafdf5739698180aeb25b2ba585b570f4cdb6cd6e"
+    PKG_VERSION="18d057d3b1e6acb317a46c2500ed17eae2edb478" # 6.18.68
+    PKG_SHA256="7c48b3a4b9aab33e78ff19e2fbde0cfc9a363649dab5988fa38bb543c1879b7f"
     PKG_URL="https://github.com/raspberrypi/linux/archive/${PKG_VERSION}.tar.gz"
     PKG_SOURCE_NAME="linux-${LINUX}-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="raspberrypi"
@@ -37,10 +37,9 @@ case "${LINUX}" in
     PKG_PATCH_DIRS="default rockchip"
     ;;
   *)
-    PKG_VERSION="aebb7274476403040d582c61478df8f4a7bf9cd3" # 7.4-rc3
-    PKG_SHA256="8d372e3959127f560d6810b59b0ab2cc8ce2b3e70872ffe884cf79a6e0f0a85d"
-    PKG_URL="https://github.com/torvalds/linux/archive/${PKG_VERSION}.tar.gz"
-    PKG_SOURCE_NAME="linux-${LINUX}-${PKG_VERSION}.tar.gz"
+    PKG_VERSION="7.4-rc7"
+    PKG_SHA256="cd2dcf0b09e287d82d400897db820882f87e7a3b4824d8ea58513e0d41a0f0e4"
+    PKG_URL="https://git.kernel.org/torvalds/t/linux-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="default"
     case ${DEVICE} in
       RK3288|RK3328|RK3399)

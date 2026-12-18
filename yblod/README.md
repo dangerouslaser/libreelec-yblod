@@ -29,9 +29,10 @@ package's `patches/` folder or `projects/<project>/patches/<package>/`. So:
   applies them in file-name order exactly as if they were stored there. A file is named
   `<package>-<number>-<subject>.patch` (`kodi-99NN-subject.patch` for Kodi's series, see
   [docs/KODI-PATCHES.md](docs/KODI-PATCHES.md) for its number ranges,
-  `linux-99NN-subject.patch`, `ffmpeg-99NN-...`) with a number above LibreELEC's own, so
-  it applies after them, and holds a unified diff (`git format-patch` output with a
-  description for Kodi's series, `diff -u` or `git diff` elsewhere). After adding,
+  `linux-99NN-subject.patch`, `ffmpeg-99NN-...`, `mesa-99NN-...`) with a number above
+  LibreELEC's own, so it applies after them, and holds a unified diff (`git format-patch`
+  output with a description for Kodi's series, `diff -u` or `git diff` elsewhere, an
+  upstream commit as it is for a backport). After adding,
   renaming or removing a patch, run `yblod/tools/link-patches.sh --fix`. Without
   arguments it only checks, and exits non-zero when an owner patch has no link or the
   wrong one, when a link has no owner patch or points at nothing, when a regular `.patch`
@@ -40,11 +41,11 @@ package's `patches/` folder or `projects/<project>/patches/<package>/`. So:
   `yblod/tools/build.sh` runs the check first and stops on a failure.
 - **Upstream files we modify** are kept to a few lines: the Kodi recipe (Kodi does not
   link libplacebo since 0.4.0, and the libplacebo recipe is stock LibreELEC again; the
-  engine vendors the part it needs), the Linux recipe (the Generic kernel is
-  Linux 7.4-rc3, [docs/KERNEL-74-20261118.txt](docs/KERNEL-74-20261118.txt)),
-  Generic's kernel configuration, the OpenGLES device options (Vulkan on), the
-  `mediacenter` meta package (the skin, the iPhone remote and the LG edition),
-  `README.md` and `.gitignore`.
+  engine vendors the part it needs), Generic's kernel configuration (the kernel is
+  LibreELEC's own, Linux 7.4-rc7, and its recipe is untouched;
+  [docs/RESYNC-20261218.txt](docs/RESYNC-20261218.txt)), the OpenGLES device options
+  (Vulkan on), the `mediacenter` meta package (the skin, the iPhone remote and the LG
+  edition), `README.md` and `.gitignore`.
 
 `yblod/tools/footprint.sh` lists everything outside the two folders that differs from the
 LibreELEC commit of the last resync. Review that list when resyncing.

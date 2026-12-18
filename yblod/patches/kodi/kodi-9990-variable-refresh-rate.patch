@@ -39,19 +39,18 @@ Formerly yblod-36, with its strings as yblod-54 renumbered them.
  xbmc/windowing/Resolution.cpp                 | 75 +++++++++++++++++
  xbmc/windowing/WinSystem.cpp                  |  1 +
  xbmc/windowing/WinSystem.h                    |  3 +
- xbmc/windowing/gbm/WinSystemGbm.cpp           | 23 +++++
- xbmc/windowing/gbm/WinSystemGbm.h             |  6 +-
- xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  9 ++
- xbmc/windowing/gbm/drm/DRMAtomic.h            |  1 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 15 +++-
+ xbmc/windowing/gbm/WinSystemGbm.h             |  1 +
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  4 +
  xbmc/windowing/gbm/drm/DRMUtils.cpp           | 84 +++++++++++++++++++
- xbmc/windowing/gbm/drm/DRMUtils.h             | 10 +++
- 14 files changed, 251 insertions(+), 2 deletions(-)
+ xbmc/windowing/gbm/drm/DRMUtils.h             |  8 ++
+ 13 files changed, 230 insertions(+), 2 deletions(-)
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index b27330b..b6c2e1e 100644
+index 4429146..d69ccf8 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -25976,6 +25976,18 @@ msgstr ""
+@@ -26001,6 +26001,18 @@ msgstr ""
  # YBLOD: the fork's strings use ids 45000 to 45999, a block Kodi does not use, so that
  # they cannot collide with strings Kodi adds.
  
@@ -71,7 +70,7 @@ index b27330b..b6c2e1e 100644
  msgctxt "#45010"
  msgid "Dolby Vision"
 diff --git a/system/settings/linux.xml b/system/settings/linux.xml
-index 9c7b440..d60c8df 100644
+index 8fed403..d555119 100644
 --- a/system/settings/linux.xml
 +++ b/system/settings/linux.xml
 @@ -237,6 +237,16 @@
@@ -92,10 +91,10 @@ index 9c7b440..d60c8df 100644
            <level>3</level>
            <default>false</default>
 diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
-index dacf5a9..6648321 100644
+index bc75115..3fe3a0f 100644
 --- a/xbmc/settings/DisplaySettings.cpp
 +++ b/xbmc/settings/DisplaySettings.cpp
-@@ -661,7 +661,13 @@ RESOLUTION CDisplaySettings::FindBestMatchingResolution(const std::map<RESOLUTIO
+@@ -709,7 +709,13 @@ RESOLUTION CDisplaySettings::FindBestMatchingResolution(const std::map<RESOLUTIO
      float score = 10 * (square_error((float)info.iScreenWidth, (float)width) +
                    square_error((float)info.iScreenHeight, (float)height) +
                    square_error(info.fRefreshRate, refreshrate));
@@ -137,7 +136,7 @@ index e6ace10..0c5c159 100644
    m_complexConditions.try_emplace("hassubtitlesfontextensions", HasSubtitlesFontExtensions);
    m_complexConditions.try_emplace("profilecanwritedatabase", ProfileCanWriteDatabase);
 diff --git a/xbmc/windowing/GraphicContext.h b/xbmc/windowing/GraphicContext.h
-index e31f777..e92bcd9 100644
+index 5490906..1281536 100644
 --- a/xbmc/windowing/GraphicContext.h
 +++ b/xbmc/windowing/GraphicContext.h
 @@ -24,6 +24,9 @@
@@ -265,10 +264,10 @@ index 37453ea..2875ca4 100644
  RESOLUTION_WHR::RESOLUTION_WHR(int newWidth,
                                 int newHeight,
 diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
-index 2815b34..e2011c6 100644
+index 6720587..5dab98d 100644
 --- a/xbmc/windowing/WinSystem.h
 +++ b/xbmc/windowing/WinSystem.h
-@@ -246,6 +246,8 @@ public:
+@@ -256,6 +256,8 @@ public:
    virtual bool SetHDR(const VideoPicture* videoPicture) { return false; }
    // UWP refreshes cached HDR state on the UI thread when this is queried.
    virtual bool IsHDRDisplay() { return false; }
@@ -277,7 +276,7 @@ index 2815b34..e2011c6 100644
    virtual HDR_STATUS ToggleHDR() { return HDR_STATUS::HDR_UNSUPPORTED; }
    virtual HDR_STATUS GetOSHDRStatus() { return HDR_STATUS::HDR_UNSUPPORTED; }
    virtual CHDRCapabilities GetDisplayHDRCapabilities() const { return {}; }
-@@ -255,6 +257,7 @@ public:
+@@ -265,6 +267,7 @@ public:
      return KODI::UTILS::Colorimetry::DEFAULT;
    }
    static const char* SETTING_WINSYSTEM_IS_HDR_DISPLAY;
@@ -286,38 +285,34 @@ index 2815b34..e2011c6 100644
    virtual bool HasSystemSdrPeakLuminance() { return false; }
  
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index c0f39a5..41af306 100644
+index b7ddb91..38178df 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -24,6 +24,7 @@
- #include "settings/Settings.h"
- #include "settings/SettingsComponent.h"
- #include "settings/lib/Setting.h"
-+#include "settings/lib/SettingsManager.h"
- #include "utils/DRMHelpers.h"
- #include "utils/DisplayInfo.h"
- #include "utils/HDRUtils.h"
-@@ -200,6 +201,8 @@ bool CWinSystemGbm::InitWindowSystem()
-   if (setting)
-     setting->SetVisible(true);
+@@ -114,7 +114,8 @@ CWinSystemGbm::CWinSystemGbm()
+   // registered for the lifetime of the object: applying the setting cycles the window system,
+   // which would otherwise unregister the callback that is doing the applying
+   CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterCallback(
+-      this, {SETTING_VIDEOSCREEN_LIMITGUISIZE, SETTING_VIDEOSCREEN_COLORRANGE});
++      this,
++      {SETTING_VIDEOSCREEN_LIMITGUISIZE, SETTING_VIDEOSCREEN_COLORRANGE, SETTING_WINSYSTEM_VRR});
+ }
  
-+  settings->GetSettingsManager()->RegisterCallback(this, {SETTING_WINSYSTEM_VRR});
-+
-   SetHDR(nullptr);
+ CWinSystemGbm::~CWinSystemGbm()
+@@ -305,6 +306,13 @@ void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& sett
  
-   CLog::Log(LOGDEBUG, "CWinSystemGbm::{} - initialized DRM", __FUNCTION__);
-@@ -210,6 +213,10 @@ bool CWinSystemGbm::DestroyWindowSystem()
- {
-   CLog::Log(LOGDEBUG, "CWinSystemGbm::{} - deinitialized DRM", __FUNCTION__);
+     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_colorRangeCallback);
+   }
++  else if (setting->GetId() == SETTING_WINSYSTEM_VRR && m_DRM)
++  {
++    // The modes the display switches between without resynchronising are flagged
++    // only while VRR is on, and VRR_ENABLED goes with the next modeset.
++    UpdateResolutions();
++    m_DRM->RequestModeset();
++  }
+ }
  
-+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
-+  if (settingsComponent && settingsComponent->GetSettings())
-+    settingsComponent->GetSettings()->GetSettingsManager()->UnregisterCallback(this);
-+
-   m_libinput.reset();
- 
-   return true;
-@@ -709,6 +716,22 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+ void CWinSystemGbm::ApplyColorRangeSetting(void* userptr)
+@@ -911,6 +919,11 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
    return m_hdrBlob.IsValid();
  }
  
@@ -326,53 +321,23 @@ index c0f39a5..41af306 100644
 +  return m_DRM && m_DRM->SupportsVrr();
 +}
 +
-+void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
-+{
-+  if (!setting || setting->GetId() != SETTING_WINSYSTEM_VRR || !m_DRM)
-+    return;
-+
-+  // The modes the display switches between without resynchronising are flagged
-+  // only while VRR is on, and VRR_ENABLED goes with the next modeset.
-+  UpdateResolutions();
-+  m_DRM->ForceModeset();
-+}
-+
  bool CWinSystemGbm::IsHDRDisplay()
  {
    auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index 5ceb283..ed294e6 100644
+index 39ea25b..535a85b 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
-@@ -11,6 +11,7 @@
- #include "VideoLayerBridge.h"
- #include "drm/DRMObject.h"
- #include "drm/DRMUtils.h"
-+#include "settings/lib/ISettingCallback.h"
- #include "threads/CriticalSection.h"
- #include "threads/SystemClock.h"
- #include "utils/DisplayInfo.h"
-@@ -36,7 +37,7 @@ namespace GBM
- {
- class CDVBridgeState;
- 
--class CWinSystemGbm : public CWinSystemBase
-+class CWinSystemGbm : public CWinSystemBase, public ISettingCallback
- {
- public:
-   CWinSystemGbm();
-@@ -81,6 +82,9 @@ public:
+@@ -93,6 +93,7 @@ public:
    KODI::UTILS::Eotf GetEotf() const override { return m_eotf; }
    bool SetHDR(const VideoPicture* videoPicture) override;
    bool IsHDRDisplay() override;
 +  bool IsVRRDisplay() override;
-+
-+  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
    CHDRCapabilities GetDisplayHDRCapabilities() const override;
  
    // holding the returned reference defers video plane teardown until it is released
 diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
-index 52aff5b..e6766f3 100644
+index 52aff5b..644e86c 100644
 --- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
 +++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
 @@ -216,6 +216,10 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
@@ -386,32 +351,8 @@ index 52aff5b..e6766f3 100644
    }
  
    // In Direct-To-Plane (dual plane) mode m_gui_plane is the output
-@@ -710,6 +714,11 @@ bool CDRMAtomic::SetVideoMode(const RESOLUTION_INFO& res, struct gbm_bo* bo)
-   return true;
- }
- 
-+void CDRMAtomic::ForceModeset()
-+{
-+  m_need_modeset = true;
-+}
-+
- bool CDRMAtomic::SetActive(bool active)
- {
-   m_dvRetry.Reset();
-diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
-index 336de24..d034b15 100644
---- a/xbmc/windowing/gbm/drm/DRMAtomic.h
-+++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
-@@ -34,6 +34,7 @@ public:
-   void FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, bool async) override;
-   bool SetVideoMode(const RESOLUTION_INFO& res, struct gbm_bo* bo) override;
-   bool SetActive(bool active) override;
-+  void ForceModeset() override;
-   bool InitDrm() override;
-   void DestroyDrm() override;
-   bool SupportsFencing() override { return true; }
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
-index c893b19..5f9bd68 100644
+index 0b91481..5b2a64e 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
 @@ -9,6 +9,7 @@
@@ -428,9 +369,9 @@ index c893b19..5f9bd68 100644
  #include "windowing/GraphicContext.h"
 +#include "windowing/WinSystem.h"
  
- #include "PlatformDefs.h"
- 
-@@ -644,6 +646,11 @@ bool CDRMUtils::InitDrm()
+ #include <algorithm>
+ #include <cmath>
+@@ -645,6 +647,11 @@ bool CDRMUtils::InitDrm()
    if (!FindPreferredMode())
      return false;
  
@@ -442,7 +383,7 @@ index c893b19..5f9bd68 100644
    ret = drmSetMaster(m_fd);
    if (ret < 0)
    {
-@@ -820,6 +827,76 @@ void CDRMUtils::DestroyDrm()
+@@ -821,6 +828,76 @@ void CDRMUtils::DestroyDrm()
    m_gui_plane = nullptr;
  }
  
@@ -519,7 +460,7 @@ index c893b19..5f9bd68 100644
  RESOLUTION_INFO CDRMUtils::GetResolutionInfo(drmModeModeInfoPtr mode)
  {
    RESOLUTION_INFO res;
-@@ -890,6 +967,8 @@ RESOLUTION_INFO CDRMUtils::GetResolutionInfo(drmModeModeInfoPtr mode)
+@@ -896,6 +973,8 @@ RESOLUTION_INFO CDRMUtils::GetResolutionInfo(drmModeModeInfoPtr mode)
      res.dwFlags = D3DPRESENTFLAG_INTERLACED;
    else
      res.dwFlags = D3DPRESENTFLAG_PROGRESSIVE;
@@ -528,7 +469,7 @@ index c893b19..5f9bd68 100644
  
    res.strMode =
        StringUtils::Format("{}x{}{} @ {:.6f} Hz", res.iScreenWidth, res.iScreenHeight,
-@@ -909,6 +988,11 @@ std::vector<RESOLUTION_INFO> CDRMUtils::GetModes()
+@@ -915,6 +994,11 @@ std::vector<RESOLUTION_INFO> CDRMUtils::GetModes()
  
    for (auto i = 0; i < m_connector->GetModesCount(); i++)
    {
@@ -541,10 +482,10 @@ index c893b19..5f9bd68 100644
      res.strId = std::to_string(i);
      resolutions.push_back(res);
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
-index 09612b0..ffaf85a 100644
+index 0e5ba5b..2ecc3db 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.h
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.h
-@@ -78,6 +78,12 @@ public:
+@@ -83,6 +83,10 @@ public:
    // means "video is over" states it here before revalidating the gui plane.
    void ReleaseVideoPlane() { m_video_plane = nullptr; }
    bool HasQuirk(int quirk) const { return m_drm_quirks & quirk; }
@@ -552,12 +493,10 @@ index 09612b0..ffaf85a 100644
 +  bool SupportsVrr() const { return m_vrrCapable; }
 +  //! Variable refresh rate is supported and turned on in the settings.
 +  bool UseVrr() const;
-+  //! Commit the mode again at the next flip, e.g. for a changed VRR_ENABLED.
-+  virtual void ForceModeset() {}
  
    std::vector<std::string> GetConnectedConnectorNames();
  
-@@ -106,6 +112,8 @@ protected:
+@@ -111,6 +115,8 @@ protected:
    CDRMPlane* m_video_plane{nullptr};
    CDRMPlane* m_gui_plane{nullptr};
    drmModeModeInfo* m_mode = nullptr;
@@ -566,7 +505,7 @@ index 09612b0..ffaf85a 100644
  
    int m_width = 0;
    int m_height = 0;
-@@ -122,6 +130,8 @@ private:
+@@ -127,6 +133,8 @@ private:
    bool FindPreferredMode();
    bool RestoreOriginalMode();
    RESOLUTION_INFO GetResolutionInfo(drmModeModeInfoPtr mode);

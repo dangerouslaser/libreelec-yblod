@@ -2,8 +2,8 @@
 # Copyright (C) 2019-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="media-driver"
-PKG_VERSION="26.4.2"
-PKG_SHA256="93e82dc3c3682feab12b8c861be8762730349d09d8c20f7dd78c0f533049e24a"
+PKG_VERSION="26.4.4"
+PKG_SHA256="f72b39f325046c811d257fa9cdf239f0f91bfdce357586bd6aa7759b685067d3"
 PKG_ARCH="x86_64"
 PKG_LICENSE="MIT"
 PKG_SITE="https://01.org/linuxmedia"
