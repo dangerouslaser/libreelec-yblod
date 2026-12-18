@@ -13,8 +13,9 @@ One series, applied in file name order through the links in
 `yblod/patches/linux/` (QMS, FreeSync and general HDMI changes). Each is `git
 format-patch` output; its header says what it does, where it came from and what
 it was tested on. Until 0.4.1 the series was 30 files (`linux-9900-00` to
-`linux-9933`); the regrouping changed no code. The series is for Linux 7.4-rc3
-(until 2026-11-18, 7.3.4; see `yblod/docs/KERNEL-74-20261118.txt`).
+`linux-9933`); the regrouping changed no code. The series is for Linux 7.4
+(written on 7.4-rc3, `yblod/docs/history/KERNEL-74-20261118.txt`; LibreELEC's
+7.4-rc7 since 2026-12-18, `yblod/docs/RESYNC-20261218.txt`).
 
 | Patch | Purpose |
 | --- | --- |
@@ -65,7 +66,7 @@ The table below covers the files of the Intel Dolby Vision tunnel (`linux-9900`,
 
 ## kodi
 
-One series on Kodi `22.0rc2-Piers`: `kodi-9900` to `kodi-9910` and
+One series on Kodi Piers `3a61251b`: `kodi-9900` to `kodi-9910` and
 `kodi-9990` in `yblod/patches/kodi/`, `kodi-9950` to `kodi-9969` in
 `yblod-engine/patches/kodi/`. [KODI-PATCHES.md](../../../yblod/docs/KODI-PATCHES.md)
 says what each patch does and where the older patches named in this

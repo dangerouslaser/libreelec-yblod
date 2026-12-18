@@ -1,0 +1,109 @@
+LibreELEC base resync, 2026-12-18
+
+This is the base YBLOD is on, and the Generic kernel with it.
+
+Prior YBLOD main: 2cc291a0c53332b0efde833756601cf0847b1f59 (0.6.0)
+Previous shared LibreELEC ancestor: 3a98afddff5b38120e34487da8851558425b06cf
+Merged LibreELEC master: a47a24ccf6c9f7edacaebe6c127028302fd73e35
+Branch: update/le-20261218
+
+This brings in 560 upstream commits (438 without merges).
+
+Generic platform updates: Kodi 22.0rc2-Piers -> Piers 3a61251b (301
+commits), Linux 7.3.4 -> 7.4-rc7 (YBLOD had 7.4-rc3 of its own), Mesa
+26.3.0 -> 26.3.2, FFmpeg 9.0.2 -> 9.0.3, media-driver 26.4.2 -> 26.4.4,
+LLVM 23.1.5 -> 23.1.8, the NVIDIA driver 580.196.07 -> 580.196.11 and
+Python 3.14.11. gcc, binutils, glibc and rust are unchanged.
+
+New in Kodi for YBLOD's users: Settings > System > Display > Colour
+range (Auto, Full, Limited; xbmc 30099, in Piers as 30665). On GBM it
+sets the connector's Broadcast RGB, so the driver outputs that range and
+signals it to the display; "Use limited colour range" only scaled the
+picture, and is migrated to Limited. YBLOD's outputs with it: the
+tunnel (Dolby Vision, HDR10, HDR10+, player-led) sets Broadcast RGB to
+Full for itself and restores the value when it ends, as before. The SDR
+output asks UseLimitedColor(), which is false while the driver does the
+compression, so it sends full-range codes for the driver to compress,
+as an ordinary video does; DV_SDR_RANGE's documents name the new
+setting.
+
+Conflicts: two, both from the Generic kernel.
+- packages/linux/package.mk: LibreELEC's. YBLOD had pinned 7.4-rc3 by
+  its GitHub commit while LibreELEC was on 7.3.4; LibreELEC's default
+  kernel is 7.4-rc7 from git.kernel.org now, so the pin is gone and the
+  recipe is no longer in footprint.sh's list.
+- projects/Generic/linux/linux.x86_64.conf: LibreELEC's 7.4-rc7
+  configuration with YBLOD's two choices on it again: CONFIG_AMD_PMC=m
+  (with CONFIG_AMD_MP2_STB=y, its default) for s2idle on Ryzen APUs, and
+  CONFIG_RTW88_8723BS=m (with CONFIG_RTW88_SDIO=m and
+  CONFIG_RTW88_8723B=m), rtw88's driver for the chip of the staging
+  rtl8723bs driver that 7.4 removed. tools/adjust_kernel_config
+  olddefconfig changes nothing else in it.
+
+Kodi: the series is rebased onto 3a61251b. 25 of the 31 patch files
+apply as they were and give the same tree; six are written again:
+- kodi-9904, kodi-9953, kodi-9958: context only.
+- kodi-9954: Kodi's GUI textures and fonts always blend with coverage
+  alpha now (its HDR composite takes the coverage in its shader), so
+  only the quads keep a UsesNativeGuiCoverage() case; the video
+  control's every-frame dirty mark is Kodi's new condition with
+  CanReuseGuiComposite() on it.
+- kodi-9957: Kodi moved the GUI composite of the GBM GLES window into
+  CGuiCompositeGLES. The Dolby Vision window keeps its own (the engine
+  reads its framebuffer), with Kodi's three changes to it: the shader is
+  rebuilt when the limited range changes, the framebuffer when its depth
+  attachment does, and DestroyRenderSystem() frees both.
+  OpenVideoStream passes the stop event to SetVideoResolution as Kodi
+  does.
+- kodi-9990: CWinSystemGbm is a settings callback itself now;
+  winsystem.vrr joins its settings, and Kodi's RequestModeset()
+  replaces the patch's ForceModeset().
+kodi-9952 and kodi-9955 were written again with kodi-9969 (below); they
+are the same changes but for one comment and one help text.
+
+Linux: all 14 patches are kept, none dropped (7.4-rc7 has none of their
+changes): linux-9900, 9901, 9910, 9912, 9913, 9920, 9922, 9923, 9924,
+9925, 9930, 9931, 9932 and 9933. Between rc3 and rc7 the files they
+patch moved lines only, except in front of amdgpu_dm_commit_planes(),
+where rc7 adds dm_plane_inherit_flip_time(): linux-9932 puts its HDR10+
+packet functions there, and its leading context is the new function's
+end now. What each patch does on 7.4, and CroqueMr's CB1 kernel patches
+triaged against it, is in history/KERNEL-74-20261118.txt.
+
+Dropped:
+- nvidia-9900 (nvidia-drm on Linux 7.4): LibreELEC carries its own
+  patches for it with 580.196.11, and nvidia-9900 no longer applies on
+  them. yblod/patches/nvidia is gone.
+
+Kept without changes: ffmpeg-9900, 9901 and 9902 (line offsets on
+9.0.3), LibreELEC-settings' yblod-0001-update-server, the kodi recipe's
+YBLOD lines, the OpenGLES device options and the mediacenter meta
+package.
+
+With the resync, on the same branch (after 0.6.0, from forum reports):
+- yblod-engine: an HDR10+ picture without MaxSCL (a Profile A stream;
+  Alien, 1979, has 0 in every picture) is converted with its
+  distribution's 99.98 % percentile as the peak instead of the title
+  playing as HDR10 (yblod-engine/vk/README.md, "After 0.6.0").
+- kodi-9969: an HDR10+ video that plays as Dolby Vision starts with one
+  HDMI mode change, as a Dolby Vision video does, instead of two.
+
+Also changed: footprint.sh's default base is a47a24cc; the records of
+the last resync and of the kernel's move to 7.4-rc3 are in history/.
+
+Source checks (on the build host, in the noble build container,
+PROJECT=Generic DEVICE=Generic ARCH=x86_64):
+- scripts/unpack fetched kodi, linux, ffmpeg, mesa, nvidia and
+  LibreELEC-settings against their recipe SHA256s and applied every
+  LibreELEC and YBLOD patch.
+- Linux: LibreELEC's three and YBLOD's 14 patches applied in build
+  order to a fresh 7.4-rc7 tree with GNU patch --fuzz=0: all apply, no
+  fuzz. amdgpu_dm.c is byte for byte what the build compiled (which had
+  linux-9932 applied with fuzz 2, before its context was refreshed).
+- Kodi: each of the 32 patch files, applied with --fuzz=0 to the tree
+  of the rebased commit before it, gives that commit's tree.
+- yblod/tools/link-patches.sh: patch links OK.
+- footprint.sh lists 65 paths; the recipes it names as modified are
+  kodi, the mediacenter meta package, the OpenGLES options and the
+  kernel configuration.
+- tools/pkgcheck kodi linux: clean.
