@@ -19,7 +19,7 @@ series. Formerly kodi-9995-realtime-passthrough.patch, unchanged.
  2 files changed, 22 insertions(+), 13 deletions(-)
 
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
-index b271caa..5dc1ad8 100644
+index 95ff339..418901c 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
 @@ -82,9 +82,9 @@ CVideoPlayerAudio::~CVideoPlayerAudio()
@@ -34,7 +34,7 @@ index b271caa..5dc1ad8 100644
  
    CAEStreamInfo::DataType streamType =
        m_audioSink.GetPassthroughStreamType(hints.codec, hints.samplerate, hints.profile);
-@@ -135,11 +135,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
+@@ -136,11 +136,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
    m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
  
    m_prevsynctype = -1;
@@ -47,7 +47,7 @@ index b271caa..5dc1ad8 100644
  
    if (m_synctype == SYNC_DISCON)
      CLog::LogF(LOGINFO, "Allowing max Out-Of-Sync Value of {} ms", m_disconAdjustTimeMs);
-@@ -486,11 +482,10 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+@@ -491,11 +487,10 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
        }
      }
  
@@ -62,7 +62,7 @@ index b271caa..5dc1ad8 100644
        if (SwitchCodecIfNeeded())
        {
          audioframe.nb_frames = 0;
-@@ -659,8 +654,6 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
+@@ -665,8 +660,6 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
    m_displayReset = false;
  
    bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
@@ -71,10 +71,10 @@ index b271caa..5dc1ad8 100644
  
    CAEStreamInfo::DataType streamType = m_audioSink.GetPassthroughStreamType(
        m_streaminfo.codec, m_streaminfo.samplerate, m_streaminfo.profile);
-@@ -674,10 +667,25 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
-   }
+@@ -681,10 +674,25 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
  
    m_pAudioCodec = std::move(codec);
+   m_hasAudioTimestamp = false;
 +  m_synctype = SyncTypeFor(*m_pAudioCodec);
  
    return true;
@@ -98,7 +98,7 @@ index b271caa..5dc1ad8 100644
  {
    std::unique_lock lock(m_info_section);
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
-index e0309f2..c7b6677 100644
+index 7dd090a..3d1999a 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
 +++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
 @@ -80,6 +80,7 @@ protected:

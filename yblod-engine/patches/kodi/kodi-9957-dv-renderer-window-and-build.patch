@@ -60,7 +60,7 @@ and -61.
  xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |   53 +
  .../VideoPlayer/VideoRenderers/CMakeLists.txt |   19 +
  .../VideoRenderers/DVBridgeGLES.cpp           |  288 ++++
- .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   90 ++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   90 +
  .../VideoRenderers/DVBridgeShaders.h.in       |    4 +
  .../VideoRenderers/HwDecRender/CMakeLists.txt |    3 +
  .../HwDecRender/RendererVAAPIGLES.cpp         |   46 +
@@ -73,9 +73,9 @@ and -61.
  xbmc/windowing/gbm/CMakeLists.txt             |    3 +
  xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp |    7 +-
  xbmc/windowing/gbm/WinSystemGbmEGLContext.h   |    1 +
- .../windowing/gbm/WinSystemGbmGLESContext.cpp | 1321 ++++++++++++++++-
- xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  111 ++
- 21 files changed, 2247 insertions(+), 22 deletions(-)
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 1526 ++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  130 +-
+ 21 files changed, 2466 insertions(+), 27 deletions(-)
  create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
  create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
  create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
@@ -132,7 +132,7 @@ index 0000000..94226d9
 +bool VideoModesetExpected();
 +} // namespace DVBRIDGE
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index c0812b6..e97d259 100644
+index 87c7bce..9bc86c0 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -10,6 +10,9 @@
@@ -145,7 +145,7 @@ index c0812b6..e97d259 100644
  
  #include "DVDCodecs/DVDCodecUtils.h"
  #include "DVDDemuxers/DVDDemux.h"
-@@ -2391,6 +2394,15 @@ void CVideoPlayer::HandlePlaySpeed()
+@@ -2455,6 +2458,15 @@ void CVideoPlayer::HandlePlaySpeed()
        }
  
        m_syncStartPtsWait.reset();
@@ -161,7 +161,7 @@ index c0812b6..e97d259 100644
        m_clock.Discontinuity(clock);
        m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
        m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
-@@ -4594,9 +4606,22 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4699,13 +4711,26 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
                                                     (double)DVD_TIME_BASE * hint.fpsscale /
                                                     (hint.fpsrate * (hint.interlaced ? 2 : 1)));
  
@@ -175,18 +175,22 @@ index c0812b6..e97d259 100644
 +      DVBRIDGE::ExpectNativeOutput(nativeDV);
 +      DVBRIDGE::ExpectVideoModeset(true);
 +#endif
-       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
--      m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
+       // CloseFile() blocks the app thread in StopThread(), don't wait for it past that
+       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false,
+                                                                          &GetStopEvent());
 +#ifdef HAVE_DVBRIDGE
 +      DVBRIDGE::ExpectNativeOutput(false);
 +      DVBRIDGE::ExpectVideoModeset(false);
 +#endif
+       if (m_bStop)
+         return false;
+-      m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
 +      m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode,
 +                                              nativeDV);
      }
    }
  
-@@ -4641,6 +4666,17 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4750,6 +4775,17 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
  
    m_HasVideo = true;
  
@@ -204,7 +208,7 @@ index c0812b6..e97d259 100644
    static_cast<IDVDStreamPlayerVideo*>(player)->SendMessage(
        std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_REQUEST_STATE), 1);
  
-@@ -5799,6 +5835,20 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+@@ -5910,6 +5946,20 @@ void CVideoPlayer::UpdatePlayState(double timeout)
  
    SPlayerState state(m_State);
  
@@ -843,7 +847,7 @@ index 7ace6ef..a3bb324 100644
  
    // textures
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 2762bc3..bfb275b 100644
+index 2516f22..f55ac2a 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -29,7 +29,12 @@
@@ -952,7 +956,7 @@ index 2762bc3..bfb275b 100644
    if (buf.videoBuffer)
    {
      buf.videoBuffer->Release();
-@@ -1065,6 +1118,20 @@ void CLinuxRendererGLES::UnInit()
+@@ -1079,6 +1132,20 @@ void CLinuxRendererGLES::UnInit()
  
    glFinish();
  
@@ -973,7 +977,7 @@ index 2762bc3..bfb275b 100644
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
    {
-@@ -1165,6 +1232,14 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1179,6 +1246,14 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
      m_currentField = FIELD_FULL;
    }
  
@@ -1019,7 +1023,7 @@ index f719b5a..3ed4029 100644
  
    // YUV decoder textures
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index 1a09b5a..8f61aed 100644
+index deb0f7b..af0643e 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 @@ -7,6 +7,9 @@
@@ -1058,7 +1062,7 @@ index 1a09b5a..8f61aed 100644
      m_fps = fps;
      m_orientation = orientation;
      m_NumberBuffers  = buffers;
-@@ -262,6 +277,10 @@ bool CRenderManager::IsConfigured() const
+@@ -264,6 +279,10 @@ bool CRenderManager::IsConfigured() const
  
  void CRenderManager::ShowVideo(bool enable)
  {
@@ -1069,7 +1073,7 @@ index 1a09b5a..8f61aed 100644
    m_showVideo = enable;
    if (!enable)
      DiscardBuffer();
-@@ -302,6 +321,12 @@ void CRenderManager::FrameMove()
+@@ -304,6 +323,12 @@ void CRenderManager::FrameMove()
        lock.unlock();
        if (!Configure())
          return;
@@ -1082,7 +1086,7 @@ index 1a09b5a..8f61aed 100644
        UpdateLatencyTweak();
        firstFrame = true;
        FrameWait(50ms);
-@@ -356,6 +381,24 @@ void CRenderManager::FrameMove()
+@@ -358,6 +383,24 @@ void CRenderManager::FrameMove()
    // to use during the render pass. PrepareOverlays MarkDirty's on libass
    // changes and on PGS/DVB/SPU arrival/disappearance.
    m_overlays.PrepareOverlays(m_presentsource);
@@ -1107,7 +1111,7 @@ index 1a09b5a..8f61aed 100644
  }
  
  void CRenderManager::PreInit()
-@@ -395,6 +438,10 @@ void CRenderManager::PreInit()
+@@ -397,6 +440,10 @@ void CRenderManager::PreInit()
  
  void CRenderManager::UnInit()
  {
@@ -1118,7 +1122,7 @@ index 1a09b5a..8f61aed 100644
    if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
    {
      m_initEvent.Reset();
-@@ -415,6 +462,7 @@ void CRenderManager::UnInit()
+@@ -417,6 +464,7 @@ void CRenderManager::UnInit()
  
    m_renderState = STATE_UNCONFIGURED;
    m_picture.Reset();
@@ -1126,7 +1130,7 @@ index 1a09b5a..8f61aed 100644
    m_bRenderGUI = false;
  
    m_initEvent.Set();
-@@ -422,6 +470,10 @@ void CRenderManager::UnInit()
+@@ -424,6 +472,10 @@ void CRenderManager::UnInit()
  
  bool CRenderManager::Flush(bool wait, bool saveBuffers)
  {
@@ -1137,7 +1141,7 @@ index 1a09b5a..8f61aed 100644
    if (!m_pRenderer)
      return true;
  
-@@ -607,8 +659,10 @@ RESOLUTION CRenderManager::GetResolution()
+@@ -609,8 +661,10 @@ RESOLUTION CRenderManager::GetResolution()
      return res;
  
    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF)
@@ -1149,7 +1153,7 @@ index 1a09b5a..8f61aed 100644
  
    return res;
  }
-@@ -629,6 +683,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+@@ -631,6 +685,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
    bool presented = false;
    if (!gui || m_pRenderer->IsGuiLayer())
    {
@@ -1161,7 +1165,7 @@ index 1a09b5a..8f61aed 100644
      SPresent& m = m_Queue[m_presentsource];
  
      if( m.presentmethod == PRESENT_METHOD_BOB )
-@@ -815,8 +874,16 @@ void CRenderManager::UpdateResolution()
+@@ -817,8 +876,16 @@ void CRenderManager::UpdateResolution()
        if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF && m_fps > 0.0f)
        {
          RESOLUTION res = CResolutionUtils::ChooseBestResolution(
@@ -1179,7 +1183,7 @@ index 1a09b5a..8f61aed 100644
          UpdateLatencyTweak();
          if (m_pRenderer)
            m_pRenderer->Update();
-@@ -827,10 +894,14 @@ void CRenderManager::UpdateResolution()
+@@ -829,10 +896,14 @@ void CRenderManager::UpdateResolution()
    }
  }
  
@@ -1195,7 +1199,7 @@ index 1a09b5a..8f61aed 100644
      m_fps = fps;
      m_picture.iWidth = width;
      m_picture.iHeight = height;
-@@ -850,6 +921,8 @@ void CRenderManager::ToggleDebug()
+@@ -852,6 +923,8 @@ void CRenderManager::ToggleDebug()
    m_renderDebug = isEnabled;
    m_debugTimer.SetExpired();
    m_renderDebugVideo = false;
@@ -1204,7 +1208,7 @@ index 1a09b5a..8f61aed 100644
  }
  
  void CRenderManager::ToggleDebugVideo()
-@@ -863,6 +936,8 @@ void CRenderManager::ToggleDebugVideo()
+@@ -865,6 +938,8 @@ void CRenderManager::ToggleDebugVideo()
    m_renderDebug = isEnabled;
    m_debugTimer.SetExpired();
    m_renderDebugVideo = true;
@@ -1213,7 +1217,7 @@ index 1a09b5a..8f61aed 100644
  }
  
  void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
-@@ -932,6 +1007,15 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
+@@ -934,6 +1009,15 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
    m.presentfield = displayField;
    m.presentmethod = presentmethod;
    m.pts = picture.pts;
@@ -1229,7 +1233,7 @@ index 1a09b5a..8f61aed 100644
    m_queued.push_back(m_free.front());
    m_free.pop_front();
    m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
-@@ -960,6 +1044,22 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
+@@ -962,6 +1046,22 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
        }
      }
      m_forceNext = false;
@@ -1252,7 +1256,7 @@ index 1a09b5a..8f61aed 100644
    }
  
    return true;
-@@ -1136,6 +1236,15 @@ void CRenderManager::PrepareNextRender()
+@@ -1138,6 +1238,15 @@ void CRenderManager::PrepareNextRender()
        ++iter;
      }
  
@@ -1268,7 +1272,7 @@ index 1a09b5a..8f61aed 100644
      // skip late frames
      while (m_queued.front() != idx)
      {
-@@ -1143,6 +1252,14 @@ void CRenderManager::PrepareNextRender()
+@@ -1145,6 +1254,14 @@ void CRenderManager::PrepareNextRender()
        {
          m_discard.push_back(m_presentsourcePast);
          m_QueueSkip++;
@@ -1376,7 +1380,7 @@ index 1580be9..d382c87 100644
    EGLint m_renderableType{0};
  
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index b3eb401..63b6c84 100644
+index ba9c7b2..8a9f793 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -7,6 +7,9 @@
@@ -1388,8 +1392,16 @@ index b3eb401..63b6c84 100644
 +#include "cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h"
  
  #include "OptionalsReg.h"
- #include "cores/RetroPlayer/process/gbm/RPProcessInfoGbm.h"
-@@ -37,8 +40,39 @@ extern "C"
+ #include "ServiceBroker.h"
+@@ -23,6 +26,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "rendering/gles/GuiCompositeShaderGLES.h"
+ #include "rendering/gles/ScreenshotSurfaceGLES.h"
+ 
+ extern "C"
+@@ -39,8 +43,39 @@ extern "C"
  #include "windowing/WindowSystemFactory.h"
  
  #include <mutex>
@@ -1429,7 +1441,7 @@ index b3eb401..63b6c84 100644
  
  using namespace KODI::WINDOWING::GBM;
  
-@@ -61,6 +95,10 @@ std::unique_ptr<CWinSystemBase> CWinSystemGbmGLESContext::CreateWinSystem()
+@@ -63,6 +98,10 @@ std::unique_ptr<CWinSystemBase> CWinSystemGbmGLESContext::CreateWinSystem()
  
  bool CWinSystemGbmGLESContext::InitWindowSystem()
  {
@@ -1440,7 +1452,7 @@ index b3eb401..63b6c84 100644
    VIDEOPLAYER::CRendererFactory::ClearRenderer();
    CDVDFactoryCodec::ClearHWAccels();
    CLinuxRendererGLES::Register();
-@@ -115,6 +153,33 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
+@@ -117,6 +156,33 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
                                               RESOLUTION_INFO& res,
                                               bool blankOtherDisplays)
  {
@@ -1474,7 +1486,7 @@ index b3eb401..63b6c84 100644
    if (res.iWidth != m_nWidth || res.iHeight != m_nHeight)
    {
      CLog::Log(LOGDEBUG, "CWinSystemGbmGLESContext::{} - resolution changed, creating a new window",
-@@ -122,7 +187,7 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
+@@ -124,7 +190,7 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
      CreateNewWindow("", fullScreen, res);
    }
  
@@ -1483,7 +1495,7 @@ index b3eb401..63b6c84 100644
    {
      CEGLUtils::Log(LOGERROR, "eglSwapBuffers failed");
      throw std::runtime_error("eglSwapBuffers failed");
-@@ -139,6 +204,144 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -141,6 +207,144 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
    if (!m_bRenderCreated)
      return;
  
@@ -1627,8 +1639,8 @@ index b3eb401..63b6c84 100644
 +
    if (rendered || videoLayer)
    {
-     bool async = !videoLayer && m_eglFence;
-@@ -189,8 +392,37 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     // A frame committed without waiting reaches the screen a vblank later
+@@ -192,47 +396,1347 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
    }
  }
  
@@ -1663,40 +1675,58 @@ index b3eb401..63b6c84 100644
 +  if ((m_dvMenu || m_dvStartup) && colorTransfer == 0)
 +    return m_guiCompositing;
 +#endif
-   m_guiCompositing = (colorTransfer != 0);
- 
-   if (m_guiCompositing)
-@@ -198,7 +430,11 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
-     if (!m_compositeShader)
-     {
-       std::string defines;
--      if (UseLimitedColor())
-+      if (UseLimitedColor()
+   m_guiColorTransfer = colorTransfer;
+-  m_compositeShaderLimited = UseLimitedColor();
+-  return m_guiComposite.Enable(colorTransfer, m_compositeShaderLimited);
++  m_guiCompositing = (colorTransfer != 0);
++
++  if (m_guiCompositing)
++  {
++    if (!m_compositeShader)
++    {
++      std::string defines;
++      m_compositeShaderLimited = UseLimitedColor()
 +#ifdef HAVE_DVBRIDGE
-+          && !m_dvState.Captured()
++                                 && !m_dvState.Captured()
 +#endif
-+          )
-         defines += "#define KODI_LIMITED_RANGE 1\n";
-       m_compositeShader = std::make_unique<CGuiCompositeShaderGLES>(defines);
-       if (!m_compositeShader->CompileAndLink())
-@@ -220,7 +456,12 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
-   }
-   else
-   {
--    m_guiFbo.Cleanup();
++          ;
++      if (m_compositeShaderLimited)
++        defines += "#define KODI_LIMITED_RANGE 1\n";
++      m_compositeShader = std::make_unique<CGuiCompositeShaderGLES>(defines);
++      if (!m_compositeShader->CompileAndLink())
++      {
++        CLog::Log(LOGERROR, "CWinSystemGbmGLESContext: failed to compile GUI composite shader");
++        m_compositeShader.reset();
++        m_guiCompositing = false;
++        return false;
++      }
++    }
++
++    if (!m_compositeShader->CreateLUTs(colorTransfer))
++    {
++      CLog::Log(LOGERROR, "CWinSystemGbmGLESContext: failed to create LUTs");
++      m_compositeShader.reset();
++      m_guiCompositing = false;
++      return false;
++    }
++  }
++  else
++  {
 +    CleanupGuiFbo();
 +    m_guiHalfFbo.Cleanup();
 +    m_guiHalf = false;
 +    m_guiHalfBound = false;
 +    m_guiRasterReady = true;
 +    m_nativeGuiCoverage = false;
-     m_guiFboWidth = 0;
-     m_guiFboHeight = 0;
-     m_compositeShader.reset();
-@@ -229,20 +470,175 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
-   return m_guiCompositing;
- }
- 
++    m_guiFboWidth = 0;
++    m_guiFboHeight = 0;
++    m_guiFboAttachDepth = false;
++    m_compositeShader.reset();
++  }
++
++  return m_guiCompositing;
++}
++
 +void CWinSystemGbmGLESContext::ScaleGuiRaster(bool viewport)
 +{
 +  GLint box[4];
@@ -1819,30 +1849,46 @@ index b3eb401..63b6c84 100644
 +#else
 +  return false;
 +#endif
-+}
-+
+ }
+ 
  bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
  {
+-  // the range is a compile time define, rebuild the shader when it changes
+-  if (m_guiComposite.IsActive() && m_compositeShaderLimited != UseLimitedColor())
 +#ifdef HAVE_DVBRIDGE
 +  UpdateDVMenu();
 +#endif
-   if (!m_guiCompositing)
-     return false;
- 
++  if (!m_guiCompositing)
++    return false;
++
 +  bool nativeCoverage = false;
++  bool captured = false;
 +#ifdef HAVE_DVBRIDGE
 +  // The Vulkan engine composes the GUI over the video (native coverage alpha).
-+  nativeCoverage = m_dvState.Captured() && !m_dvMenu;
++  captured = m_dvState.Captured();
++  nativeCoverage = captured && !m_dvMenu;
 +#endif
++  // the range is a compile time define, rebuild the shader when it changes (Dolby Vision
++  // output does not use the shader)
++  if (!captured && m_compositeShader && m_compositeShaderLimited != UseLimitedColor())
+   {
+-    m_guiComposite.Disable();
++    m_compositeShader.reset();
+     if (!SetGuiCompositing(m_guiColorTransfer))
+       return false;
+     // a skipped GUI walk would leave the GUI plane with the old range
+     if (!guiWillRender)
+       CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+   }
 +  if (nativeCoverage != m_nativeGuiCoverage)
 +    m_guiFboClean = false;
 +  m_nativeGuiCoverage = nativeCoverage;
-   m_guiWillRender = guiWillRender;
++  m_guiWillRender = guiWillRender;
 +  if (guiWillRender || m_dvOverlays)
 +    ++m_guiRevision;
- 
-   int width = m_nWidth;
-   int height = m_nHeight;
++
++  int width = m_nWidth;
++  int height = m_nHeight;
 +  const char* half = std::getenv("DV_PRIVATE_GUI_HALF");
 +  const bool guiHalf = nativeCoverage && width == 3840 && height == 2160 && half &&
 +                       std::strcmp(half, "1") == 0;
@@ -1854,41 +1900,43 @@ index b3eb401..63b6c84 100644
 +              guiHalf ? width / 2 : width, guiHalf ? height / 2 : height, width, height);
 +  }
 +  m_guiHalf = guiHalf;
- 
++
 +  // Shared with the Vulkan engine (a 4K GUI only); DV_VULKAN_GUI_COPY=1
 +  // keeps the per-frame copy (for comparison).
 +  const char* copy = std::getenv("DV_VULKAN_GUI_COPY");
 +  const bool share = nativeCoverage && width == 3840 && height == 2160 &&
 +                     !(copy && std::strcmp(copy, "1") == 0) && !m_guiShareFailed;
-   // create or recreate FBO if size changed
--  if (!m_guiFbo.IsValid() || m_guiFboWidth != width || m_guiFboHeight != height)
++  // create or recreate FBO if size or attachments changed
++  const bool attachDepth = GetEnabledFrontToBackRendering();
 +  if (!m_guiFbo.IsValid() || m_guiFboWidth != width || m_guiFboHeight != height ||
-+      share != (m_guiBo != nullptr))
-   {
--    m_guiFbo.Cleanup();
++      m_guiFboAttachDepth != attachDepth || share != (m_guiBo != nullptr))
++  {
 +    ++m_guiRevision;
 +    CleanupGuiFbo();
- 
-     if (!m_guiFbo.Initialize())
-     {
-@@ -254,7 +650,7 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
-     {
-       CLog::Log(LOGERROR, "CWinSystemGbmGLESContext: failed to create GUI FBO texture {}x{}", width,
-                 height);
--      m_guiFbo.Cleanup();
++
++    if (!m_guiFbo.Initialize())
++    {
++      CLog::Log(LOGERROR, "CWinSystemGbmGLESContext: failed to initialize GUI FBO");
++      return false;
++    }
++
++    if (!m_guiFbo.CreateAndBindToTexture(GL_TEXTURE_2D, width, height, GL_RGBA))
++    {
++      CLog::Log(LOGERROR, "CWinSystemGbmGLESContext: failed to create GUI FBO texture {}x{}", width,
++                height);
 +      CleanupGuiFbo();
-       return false;
-     }
- 
-@@ -263,10 +659,24 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
-       CLog::Log(LOGERROR,
-                 "CWinSystemGbmGLESContext: failed to attach depth buffer to GUI FBO {}x{}", width,
-                 height);
--      m_guiFbo.Cleanup();
++      return false;
++    }
++
++    if (attachDepth && !m_guiFbo.AttachDepthBuffer(width, height))
++    {
++      CLog::Log(LOGERROR,
++                "CWinSystemGbmGLESContext: failed to attach depth buffer to GUI FBO {}x{}", width,
++                height);
 +      CleanupGuiFbo();
-       return false;
-     }
- 
++      return false;
++    }
++
 +    if (share && !ShareGuiFbo(width, height))
 +    {
 +      // The engine copies the texture instead.
@@ -1896,28 +1944,38 @@ index b3eb401..63b6c84 100644
 +      m_guiShareFailed = true;
 +      CleanupGuiFbo();
 +      if (!m_guiFbo.Initialize() || !m_guiFbo.CreateAndBindToTexture(GL_TEXTURE_2D, width, height, GL_RGBA) ||
-+          (GetEnabledFrontToBackRendering() && !m_guiFbo.AttachDepthBuffer(width, height)))
++          (attachDepth && !m_guiFbo.AttachDepthBuffer(width, height)))
 +      {
 +        CleanupGuiFbo();
 +        return false;
 +      }
 +    }
 +
-     m_guiFboWidth = width;
-     m_guiFboHeight = height;
-     m_guiFboClean = false; // fresh FBO is undefined, force a clear
-@@ -283,16 +693,50 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
-   //! lets the GUI walk skip while CompositeGui still runs each video frame,
-   //! re-using this cached sRGB FBO as the composite source.
-   if (!guiWillRender)
++    m_guiFboWidth = width;
++    m_guiFboHeight = height;
++    m_guiFboAttachDepth = attachDepth;
++    m_guiFboClean = false; // fresh FBO is undefined, force a clear
++    CLog::Log(LOGDEBUG, "CWinSystemGbmGLESContext: created GUI FBO {}x{}", width, height);
++  }
++
++  // When GUI render is being skipped, leave the FBO bind/clear out: nothing
++  // will draw into it this frame. The FBO's prior sRGB GUI content is
++  // implicitly preserved across the skipped frame as a side effect.
++  //! @todo The preserved sRGB FBO is currently not leveraged: D2P reuses the
++  //! post-PQ GUI plane back buffer directly via display HW, and single-plane
++  //! never reaches !guiWillRender (the dirty-driven skip is gated on
++  //! IsRenderingVideoLayer). Future single-plane "gate, don't move" work
++  //! lets the GUI walk skip while CompositeGui still runs each video frame,
++  //! re-using this cached sRGB FBO as the composite source.
++  if (!guiWillRender)
 +  {
 +    if (CanReuseGuiComposite() && (++m_guiReusedFrames <= 3 || m_guiReusedFrames % 120 == 0))
 +      CLog::Log(LOGINFO, "Private native GUI cache: reused_frames={} empty={}",
 +                m_guiReusedFrames, m_guiFboClean);
-     return true;
++    return true;
 +  }
  
--  if (!m_guiFbo.BeginRender())
+-  return m_guiComposite.Begin(guiWillRender, m_nWidth, m_nHeight, GetEnabledFrontToBackRendering());
 +  // From here GL draws into the GUI framebuffer: the clear below, the GUI pass (subtitles
 +  // and the debug overlay included) and the half-resolution upscale in EndGuiComposite().
 +  ++m_guiWrites;
@@ -1935,7 +1993,7 @@ index b3eb401..63b6c84 100644
 +    }
 +  }
 +  if (!(m_guiHalf ? m_guiHalfFbo : m_guiFbo).BeginRender())
-     return false;
++    return false;
 +  if (m_guiHalf)
 +  {
 +    glGetIntegerv(GL_VIEWPORT, m_guiSavedViewport);
@@ -1944,21 +2002,22 @@ index b3eb401..63b6c84 100644
 +    ScaleGuiRaster(true);
 +    ScaleGuiRaster(false);
 +  }
- 
-   // Clear only when the FBO holds stale content; idle frames are already clean.
-   if (!m_guiFboClean)
-   {
++
++  // Clear only when the FBO holds stale content; idle frames are already clean.
++  if (!m_guiFboClean)
++  {
 +    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
 +    if (m_guiHalf)
 +      glDisable(GL_SCISSOR_TEST);
-     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-     glClear(GL_COLOR_BUFFER_BIT);
++    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
 +    if (m_guiHalf && scissor)
 +      glEnable(GL_SCISSOR_TEST);
-     m_guiFboClean = true;
-   }
- 
-@@ -301,6 +745,84 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
++    m_guiFboClean = true;
++  }
++
++  return true;
+ }
  
  void CWinSystemGbmGLESContext::EndGuiComposite()
  {
@@ -2040,13 +2099,19 @@ index b3eb401..63b6c84 100644
 +                columns * rows, error);
 +    }
 +  }
-   if (m_guiWillRender)
-     m_guiFbo.EndRender();
- 
-@@ -313,6 +835,14 @@ void CWinSystemGbmGLESContext::EndGuiComposite()
-   if (isD2P && !m_guiWillRender)
-     return;
- 
++  if (m_guiWillRender)
++    m_guiFbo.EndRender();
++
++  // When the GUI render is skipped this frame, Flip(hasRendered=false, ...)
++  // will skip eglSwapBuffers and the back-buffer contents never reach the
++  // screen. Clearing it is pure waste. Gate on D2P because single-plane
++  // never reaches !m_guiWillRender (the dirty-driven skip is gated on
++  // IsRenderingVideoLayer()), so this is the only path that triggers.
+   const bool isD2P = m_DRM && m_DRM->GetVideoPlane() != nullptr && m_DRM->GetGuiPlane() != nullptr;
+-  m_guiComposite.End(isD2P);
++  if (isD2P && !m_guiWillRender)
++    return;
++
 +  // Native Dolby Vision output presents the engine's buffers: the back buffer is not swapped
 +  // while it lasts and nothing draws into it (the GUI goes to its framebuffer, the video to
 +  // the engine). One clear when it begins keeps it black for whatever reads it; EndDVBridge()
@@ -2055,26 +2120,55 @@ index b3eb401..63b6c84 100644
 +    return;
 +  m_nativeBackBufferCleared = m_nativeGuiCoverage;
 +
-   // Clear the backbuffer before video renders. In the FBO compositing path,
-   // video renders in the RenderEx pass with clear=false, so DrawBlackBars is
-   // never called. Without this clear, letterbox areas retain stale content
-@@ -337,7 +867,11 @@ void CWinSystemGbmGLESContext::CompositeGui()
-   //   D2P:          "FBO is empty/clean AND back buffer cache is invalid"
-   if (m_guiWillRender)
-   {
--    const bool guiEmpty = (GetGUIElementCount() == 0);
++  // Clear the backbuffer before video renders. In the FBO compositing path,
++  // video renders in the RenderEx pass with clear=false, so DrawBlackBars is
++  // never called. Without this clear, letterbox areas retain stale content
++  // from the swap chain when the display resolution doesn't change between
++  // GUI and video playback.
++  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++  glClear(GL_COLOR_BUFFER_BIT);
+ }
+ 
++// CompositeGui is the last GL operation in the frame (called just before EndRender).
++// GL state (blend mode, active texture, vertex arrays) is not restored afterward;
++// the next frame's rendering sets its own state.
+ void CWinSystemGbmGLESContext::CompositeGui()
+ {
+-  const bool isD2P = m_DRM && m_DRM->GetVideoPlane() != nullptr && m_DRM->GetGuiPlane() != nullptr;
+-  m_guiComposite.Composite(isD2P, GetGUIElementCount());
++  if (!m_guiFbo.IsValid() || !m_guiFbo.IsBound() || !m_compositeShader)
++    return;
++
++  // Only update m_guiFboClean when GUI render fired this frame; otherwise the
++  // FBO is in the same state as the previous frame and the flag stays as-is.
++  // m_guiFboClean meaning depends on context:
++  //   single-plane: "FBO is empty/clean" (no composite work needed)
++  //   D2P:          "FBO is empty/clean AND back buffer cache is invalid"
++  if (m_guiWillRender)
++  {
 +    const bool guiEmpty = (GetGUIElementCount() == 0)
 +#ifdef HAVE_DVBRIDGE
 +                         && !(m_nativeGuiCoverage && m_dvOverlays)
 +#endif
 +                         ;
-     m_guiFboClean = guiEmpty;
-     if (guiEmpty)
-       return;
-@@ -356,6 +890,13 @@ void CWinSystemGbmGLESContext::CompositeGui()
-       m_DRM->GetGuiPlane() != nullptr)
-     return;
- 
++    m_guiFboClean = guiEmpty;
++    if (guiEmpty)
++      return;
++  }
++  else if (m_guiFboClean)
++  {
++    return;
++  }
++
++  // D2P with no new render: the cached PQ frame is already in the GUI plane
++  // back buffer from the prior composite. Skip the shader pass entirely; Flip
++  // will skip eglSwapBuffers too (hasRendered==false because Render was not
++  // called), and the display HW keeps scanning out the cached frame while the
++  // video plane updates independently via atomic commit.
++  if (!m_guiWillRender && m_DRM && m_DRM->GetVideoPlane() != nullptr &&
++      m_DRM->GetGuiPlane() != nullptr)
++    return;
++
 +#ifdef HAVE_DVBRIDGE
 +  // Dolby Vision output takes the GUI texture itself: the Vulkan engine composes it over the
 +  // video, the menu output packs it.
@@ -2082,21 +2176,63 @@ index b3eb401..63b6c84 100644
 +    return;
 +#endif
 +
-   glActiveTexture(GL_TEXTURE0);
-   glBindTexture(GL_TEXTURE_2D, m_guiFbo.Texture());
- 
-@@ -375,7 +916,9 @@ void CWinSystemGbmGLESContext::CompositeGui()
-   float w = static_cast<float>(m_guiFboWidth);
-   float h = static_cast<float>(m_guiFboHeight);
- 
++  glActiveTexture(GL_TEXTURE0);
++  glBindTexture(GL_TEXTURE_2D, m_guiFbo.Texture());
++
++  glEnable(GL_BLEND);
++
++  // In D2P, the GUI plane is composited against a separate video plane by
++  // the display HW. The default glBlendFunc also blends the alpha channel,
++  // leaving the GUI plane buffer with src.a^2; the hardware composite then
++  // reads that squared alpha and translucent GUI pixels render at the
++  // wrong opacity. Replace the stored alpha so the hardware sees src.a.
++  if (m_DRM->GetVideoPlane() && m_DRM->GetGuiPlane())
++    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
++  else
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++
++  // set up orthographic projection (screen coords, Y-down)
++  float w = static_cast<float>(m_guiFboWidth);
++  float h = static_cast<float>(m_guiFboHeight);
++
 +  // BEGIN GUI target projection (also exercised by the GPU orientation regression).
-   GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
++  GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
 +  // END GUI target projection
++
++  m_compositeShader->SetProjection(proj);
++  m_compositeShader->Enable();
++
++  GLint posLoc = m_compositeShader->GetPosLoc();
++  GLint texLoc = m_compositeShader->GetTexLoc();
++
++  GLfloat vert[4][2] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
++  GLfloat tex[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
++  GLubyte idx[4] = {0, 1, 3, 2};
++
++  glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, vert);
++  glVertexAttribPointer(texLoc, 2, GL_FLOAT, GL_FALSE, 0, tex);
++  glEnableVertexAttribArray(posLoc);
++  glEnableVertexAttribArray(texLoc);
++
++  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
++
++  glDisableVertexAttribArray(posLoc);
++  glDisableVertexAttribArray(texLoc);
++
++  m_compositeShader->Disable();
+ }
  
-   m_compositeShader->SetProjection(proj);
-   m_compositeShader->Enable();
-@@ -400,6 +943,766 @@ void CWinSystemGbmGLESContext::CompositeGui()
-   m_compositeShader->Disable();
+ bool CWinSystemGbmGLESContext::DestroyRenderSystem()
+ {
+-  m_guiComposite.Disable();
++  CleanupGuiFbo();
++  m_guiHalfFbo.Cleanup();
++  m_guiFboWidth = 0;
++  m_guiFboHeight = 0;
++  m_guiFboAttachDepth = false;
++  m_compositeShader.reset();
++  m_guiCompositing = false;
+   return CRenderSystemGLES::DestroyRenderSystem();
  }
  
 +#ifdef HAVE_DVBRIDGE
@@ -2863,10 +2999,15 @@ index b3eb401..63b6c84 100644
  {
    const EGLint version = (m_renderableType == EGL_OPENGL_ES3_BIT) ? 3 : 2;
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index 7c6a04f..59fc3e7 100644
+index 410d732..fd22da5 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-@@ -13,7 +13,14 @@
+@@ -9,11 +9,20 @@
+ #pragma once
+ 
+ #include "WinSystemGbmEGLContext.h"
+-#include "rendering/gles/GuiCompositeGLES.h"
++#include "cores/VideoPlayer/VideoRenderers/FrameBufferObject.h"
  #include "rendering/gles/RenderSystemGLES.h"
  #include "utils/EGLUtils.h"
  
@@ -2878,13 +3019,17 @@ index 7c6a04f..59fc3e7 100644
 +#include "cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h"
 +#include "drm/DVBridgeState.h"
 +#endif
++
++class CGuiCompositeShaderGLES;
  
- class CGuiCompositeShaderGLES;
+ class CVaapiProxy;
  
-@@ -48,23 +55,127 @@ public:
+@@ -46,17 +55,132 @@ public:
+   bool BeginGuiComposite(bool guiWillRender) override;
    void EndGuiComposite() override;
    void CompositeGui() override;
-   bool IsHdrComposite() const override { return m_guiCompositing; }
+-  bool IsHdrComposite() const override { return m_guiComposite.IsActive(); }
++  bool IsHdrComposite() const override { return m_guiCompositing; }
 +  bool UsesNativeGuiCoverage() const override { return m_nativeGuiCoverage; }
 +  bool CanReuseGuiComposite() const override;
 +  float GetFrameLatencyAdjustment() override;
@@ -2928,6 +3073,7 @@ index 7c6a04f..59fc3e7 100644
 +#endif
  
  private:
+-  CGuiCompositeGLES m_guiComposite;
 +  void ScaleGuiRaster(bool viewport);
 +  // The GUI framebuffer's texture on a GBM buffer, for the Vulkan engine to
 +  // read in place: no per-frame copy.
@@ -2940,8 +3086,8 @@ index 7c6a04f..59fc3e7 100644
 +  uint32_t m_guiBoOffset{0};
 +  uint64_t m_guiBoModifier{0};
 +  bool m_guiShareFailed{false}; // not again: the engine copies the texture
-   bool m_guiCompositing{false};
-   CFrameBufferObject m_guiFbo;
++  bool m_guiCompositing{false};
++  CFrameBufferObject m_guiFbo;
 +  CFrameBufferObject m_guiHalfFbo;
 +  bool m_guiHalf{false};
 +  bool m_guiHalfBound{false};
@@ -2953,17 +3099,21 @@ index 7c6a04f..59fc3e7 100644
 +  unsigned m_guiReusedFrames{0};
 +  GLint m_guiSavedViewport[4]{};
 +  GLint m_guiSavedScissor[4]{};
-   int m_guiFboWidth{0};
-   int m_guiFboHeight{0};
-   // True when the GUI FBO is empty (no draws this frame); CompositeGui skips composite when true.
-   bool m_guiFboClean{false};
-   // Whether the GUI render pass will run this frame; set by BeginGuiComposite.
-   bool m_guiWillRender{true};
++  int m_guiFboWidth{0};
++  int m_guiFboHeight{0};
++  bool m_guiFboAttachDepth{false};
++  // The transfer the compositing was last set for, and the range its shader was built for.
+   int m_guiColorTransfer{0};
+   bool m_compositeShaderLimited{false};
++  // True when the GUI FBO is empty (no draws this frame); CompositeGui skips composite when true.
++  bool m_guiFboClean{false};
++  // Whether the GUI render pass will run this frame; set by BeginGuiComposite.
++  bool m_guiWillRender{true};
 +  bool m_nativeGuiCoverage{false};
 +  // The EGL back buffer was cleared since native Dolby Vision output began (EndGuiComposite).
 +  bool m_nativeBackBufferCleared{false};
- 
-   std::unique_ptr<CGuiCompositeShaderGLES> m_compositeShader;
++
++  std::unique_ptr<CGuiCompositeShaderGLES> m_compositeShader;
 +#ifdef HAVE_DVBRIDGE
 +  std::unique_ptr<CDVBridgeGLES> m_dvBridge;
 +  CDVBridgeState m_dvState;

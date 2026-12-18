@@ -151,9 +151,11 @@ resolution anyway).
 | Automatic fallback | On by default. When the display does not have the selected output mode, the next one it has is used: Dolby Vision, then Convert to HDR10, then Convert to SDR. One exception: a display Kodi sends HDR to (Kodi's "Adjust display HDR mode" on, HDR in the EDID) still gets an HDR10 or HLG base layer from Kodi as it is, since that keeps more of the picture than an SDR conversion; Profile 5 and the SDR-compatible profiles are converted. A notification says once which output is used. The fallback never chooses Dolby Vision (player-led); selected where it is not available, it falls back as Dolby Vision does. Off: a video whose output mode is missing plays as its base layer, as before. |
 | HDR videos on an SDR display | **YBLOD's SDR conversion** (default): HDR10, HDR10+ and HLG videos take the same conversion where Kodi would otherwise tone-map them (the display is not sent HDR): HDR10+ scene by scene from its metadata (`dvvk_hdr10plus_to_dovi`), HDR10 and HLG with one curve for the whole video from the mastering display's peak (`dvvk_hdr10_to_dovi`; HLG as BT.2100's 1000-nit display would show it). **Kodi's tone mapping**: Kodi's shader, which is cheaper on a slow GPU (`DV_SDR_HDR_SOURCES=0` does the same). |
 
-RGB range follows Kodi's "Use limited colour range" (`DV_SDR_RANGE`), for the
-picture and the GUI over it, exactly as Kodi's own pages do; the link's depth
-and the kernel's `Broadcast RGB` stay what the desktop has.
+RGB range follows Kodi's "Colour range" (`DV_SDR_RANGE`), for the picture and
+the GUI over it, exactly as Kodi's own pages do: with Limited, Kodi sets the
+kernel's `Broadcast RGB` and the driver compresses the range, and the engine
+makes limited-range pictures only where the connector has no such property.
+The link's depth and `Broadcast RGB` stay what the desktop has.
 
 **What Kodi's shader still plays.** Whatever the engine does not take:
 software-decoded, interlaced and 3D videos, pictures over 3840x2160, and any

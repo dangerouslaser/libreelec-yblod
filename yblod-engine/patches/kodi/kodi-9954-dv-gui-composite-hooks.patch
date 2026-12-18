@@ -9,9 +9,10 @@ sRGB layer, and an unchanged GUI can be reused instead of drawn again.
 Two CWinSystemBase hooks, both false outside that window, let the rest
 of Kodi take part:
 
-- UsesNativeGuiCoverage(): GUI textures, fonts and quads blend for an
-  sRGB layer with coverage alpha, not with the HDR composite's
-  compensated alpha; PGS and other HDR subtitle overlays are
+- UsesNativeGuiCoverage(): GUI quads blend for an sRGB layer with
+  coverage alpha (textures and fonts do so everywhere since Kodi's HDR
+  composite takes the coverage in its shader); PGS and other HDR
+  subtitle overlays are
   drawn into the GUI layer with their palette converted to sRGB instead
   of being composited as HDR; the window manager does not trust the
   swapchain's buffer age for that separate framebuffer.
@@ -35,20 +36,19 @@ Formerly the GUI parts of yblod-03, with yblod-12 (GUI redraw), -13
  .../VideoRenderers/OverlayRenderer.h          |  1 +
  .../VideoRenderers/OverlayRendererGLES.cpp    |  1 +
  .../VideoRenderers/OverlayRendererUtil.cpp    |  5 ++++-
- xbmc/guilib/GUIFontTTFGLES.cpp                |  3 ++-
- xbmc/guilib/GUITextureGLES.cpp                |  8 +++++--
+ xbmc/guilib/GUITextureGLES.cpp                |  4 +++-
  xbmc/guilib/GUIVideoControl.cpp               |  3 ++-
  xbmc/guilib/GUIWindowManager.cpp              |  5 +++++
  xbmc/guilib/GUIWindowManager.h                |  4 ++++
  xbmc/video/windows/GUIWindowFullScreen.cpp    |  3 ++-
  xbmc/windowing/WinSystem.h                    |  2 ++
- 12 files changed, 66 insertions(+), 9 deletions(-)
+ 11 files changed, 61 insertions(+), 7 deletions(-)
 
 diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
-index fde4e79..87dd40d 100644
+index b4ee727..c640e6f 100644
 --- a/xbmc/application/Application.cpp
 +++ b/xbmc/application/Application.cpp
-@@ -1547,6 +1547,8 @@ void CApplication::UnlockFrameMoveGuard()
+@@ -1548,6 +1548,8 @@ void CApplication::UnlockFrameMoveGuard()
  void CApplication::FrameMove(bool processEvents, bool processGUI)
  {
    const auto appPlayer = GetComponent<CApplicationPlayer>();
@@ -57,7 +57,7 @@ index fde4e79..87dd40d 100644
    bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
    if (processEvents)
    {
-@@ -1640,10 +1642,26 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
+@@ -1641,10 +1643,26 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
      if (!m_skipGuiRender && appPlayer->IsRenderingVideoLayer() &&
          !CServiceBroker::GetGUI()->GetWindowManager().HasDirtyRegions())
        m_skipGuiRender = true;
@@ -85,7 +85,7 @@ index fde4e79..87dd40d 100644
    // this will go away when render systems gets its own thread
    CServiceBroker::GetWinSystem()->DriveRenderLoop();
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
-index f3d63e0..797be00 100644
+index 9f00d5e..1aaa31f 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
 @@ -152,8 +152,11 @@ void CRenderer::Render(int idx, float depth)
@@ -132,7 +132,7 @@ index f3d63e0..797be00 100644
  {
    std::unique_lock lock(m_section);
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
-index 8977a27..90936c1 100644
+index b77fb08..32eb3b3 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
 @@ -115,6 +115,7 @@ namespace OVERLAY {
@@ -144,7 +144,7 @@ index 8977a27..90936c1 100644
      /*!
       * \brief Pre-walk hook: render libass output for the present slot.
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
-index 68a7673..c67a7bf 100644
+index 801945e..ddd6d39 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
 @@ -182,6 +182,7 @@ COverlayTextureGLES::COverlayTextureGLES(const CDVDOverlayImage& o, CRect& rSour
@@ -156,10 +156,10 @@ index 68a7673..c67a7bf 100644
      {
        for (uint32_t& px : rgba)
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
-index bb48ad4..bb34cb9 100644
+index ed8ea4c..0ddfed7 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
-@@ -287,8 +287,11 @@ bool ShouldConvertPQPaletteToSRGB(bool isHDROverlay)
+@@ -371,8 +371,11 @@ bool ShouldConvertPQPaletteToSRGB(bool isHDROverlay)
      return false;
  
    // Convert to sRGB unless the overlay is going to a PQ destination: the HDR
@@ -172,65 +172,40 @@ index bb48ad4..bb34cb9 100644
    const bool destinationIsPQ =
        winSystem->IsHdrComposite() || winSystem->GetEotf() != KODI::UTILS::Eotf::TRADITIONAL_SDR;
    return !destinationIsPQ;
-diff --git a/xbmc/guilib/GUIFontTTFGLES.cpp b/xbmc/guilib/GUIFontTTFGLES.cpp
-index 6554740..9cd729d 100644
---- a/xbmc/guilib/GUIFontTTFGLES.cpp
-+++ b/xbmc/guilib/GUIFontTTFGLES.cpp
-@@ -135,7 +135,8 @@ bool CGUIFontTTFGLES::FirstBegin()
-   // alpha blend that approximately matches SDR perceived translucency. It
-   // is a "close enough" compromise; a mathematically correct fix would
-   // require linear-light compositing (too expensive on typical ARM GPUs).
--  if (CServiceBroker::GetWinSystem()->IsHdrComposite())
-+  if (CServiceBroker::GetWinSystem()->IsHdrComposite() &&
-+      !CServiceBroker::GetWinSystem()->UsesNativeGuiCoverage())
-     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-   else
-     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_ONE);
 diff --git a/xbmc/guilib/GUITextureGLES.cpp b/xbmc/guilib/GUITextureGLES.cpp
-index a55365e..34ef705 100644
+index 48f4be8..5887954 100644
 --- a/xbmc/guilib/GUITextureGLES.cpp
 +++ b/xbmc/guilib/GUITextureGLES.cpp
-@@ -123,7 +123,8 @@ void CGUITextureGLES::Begin(KODI::UTILS::COLOR::Color color)
-     // coverage alpha; HDR FBO composite uses a compensated squared-alpha
-     // blend because the FBO is color-transformed to PQ/HLG before composite,
-     // and alpha blending in non-linear space is mathematically wrong.
--    if (CServiceBroker::GetWinSystem()->IsHdrComposite())
-+    if (CServiceBroker::GetWinSystem()->IsHdrComposite() &&
-+        !CServiceBroker::GetWinSystem()->UsesNativeGuiCoverage())
-       glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA,
-                           GL_ONE_MINUS_SRC_ALPHA);
-     else
-@@ -295,7 +296,10 @@ void CGUITextureGLES::DrawQuad(const CRect& rect,
+@@ -287,7 +287,9 @@ void CGUITextureGLES::DrawQuad(const CRect& rect,
  
    if (blending)
    {
--    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+-    if (CServiceBroker::GetWinSystem()->IsHdrComposite())
 +    if (CServiceBroker::GetWinSystem()->UsesNativeGuiCoverage())
 +      glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-+    else
-+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-     glEnable(GL_BLEND);
-   }
-   else
++    else if (CServiceBroker::GetWinSystem()->IsHdrComposite())
+       glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_ONE);
+     else
+       glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 diff --git a/xbmc/guilib/GUIVideoControl.cpp b/xbmc/guilib/GUIVideoControl.cpp
-index 88bc119..b919fec 100644
+index e46a488..844b035 100644
 --- a/xbmc/guilib/GUIVideoControl.cpp
 +++ b/xbmc/guilib/GUIVideoControl.cpp
-@@ -38,7 +38,8 @@ void CGUIVideoControl::Process(unsigned int currentTime, CDirtyRegionList &dirty
-   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-   // Only fire for single-plane renderers where video draws via the GUI walk.
-   // See CGUIWindowFullScreen::Process for full rationale.
--  if (!appPlayer->IsRenderingVideoLayer())
-+  if (!appPlayer->IsRenderingVideoLayer() &&
-+      !CServiceBroker::GetWinSystem()->CanReuseGuiComposite())
+@@ -42,7 +42,8 @@ void CGUIVideoControl::Process(unsigned int currentTime, CDirtyRegionList &dirty
+   const bool renderingInGui = renderingVideo && !appPlayer->IsRenderingVideoLayer();
+   // Also once whenever the video starts, stops or changes layer, so its area
+   // is redrawn: on its own layer that opens or closes the hole for it
+-  if (renderingInGui || renderingVideo != m_renderingVideo || renderingInGui != m_renderingInGui)
++  if ((renderingInGui && !CServiceBroker::GetWinSystem()->CanReuseGuiComposite()) ||
++      renderingVideo != m_renderingVideo || renderingInGui != m_renderingInGui)
      MarkDirtyRegion();
- 
-   CGUIControl::Process(currentTime, dirtyregions);
+   m_renderingVideo = renderingVideo;
+   m_renderingInGui = renderingInGui;
 diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
-index 137a7dd..e4bf98d 100644
+index 991b4ac..13944bf 100644
 --- a/xbmc/guilib/GUIWindowManager.cpp
 +++ b/xbmc/guilib/GUIWindowManager.cpp
-@@ -1332,6 +1332,7 @@ void CGUIWindowManager::MarkDirty()
+@@ -1333,6 +1333,7 @@ void CGUIWindowManager::MarkDirty()
  
  void CGUIWindowManager::MarkDirty(const CRect& rect)
  {
@@ -238,7 +213,7 @@ index 137a7dd..e4bf98d 100644
    m_tracker.MarkDirtyRegion(CDirtyRegion(rect));
  
    CGUIWindow* pWindow = GetWindow(GetActiveWindow());
-@@ -1431,6 +1432,10 @@ bool CGUIWindowManager::Render()
+@@ -1432,6 +1433,10 @@ bool CGUIWindowManager::Render()
    CSingleExit lock(CServiceBroker::GetWinSystem()->GetGfxContext());
  
    int bufferAge = CServiceBroker::GetWinSystem()->GetBufferAge();
@@ -293,12 +268,12 @@ index 5f5a555..d972fd6 100644
  
    m_controlStats->Reset();
 diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
-index ebd9ef1..2815b34 100644
+index 824cb05..6720587 100644
 --- a/xbmc/windowing/WinSystem.h
 +++ b/xbmc/windowing/WinSystem.h
-@@ -281,6 +281,8 @@ public:
-   // yields wrong transparency. When true, GUI draws select a compensated
-   // alpha blend (see CGUIFontTTFGLES::FirstBegin).
+@@ -291,6 +291,8 @@ public:
+   // yields wrong transparency. The composite shader compensates by squaring
+   // the GUI coverage (see gles_gui_composite.frag).
    virtual bool IsHdrComposite() const { return false; }
 +  virtual bool UsesNativeGuiCoverage() const { return false; }
 +  virtual bool CanReuseGuiComposite() const { return false; }
