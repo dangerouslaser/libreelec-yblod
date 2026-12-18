@@ -210,9 +210,9 @@ index 17c9e920fa49..b6356c269766 100644
  #include <drm/drm_eld.h>
  #include <drm/drm_mode.h>
  #include <drm/drm_vblank.h>
-@@ -3852,6 +3853,104 @@ STATIC_IFN_KUNIT void dm_arm_vblank_event_pre_programming(struct amdgpu_crtc *ac
+@@ -3882,6 +3883,104 @@ dm_plane_inherit_flip_time(struct dc_plane_state *dc_plane_state,
+ 		dc_plane_state->time = old_dc_plane_state->time;
  }
- EXPORT_IF_KUNIT(dm_arm_vblank_event_pre_programming);
  
 +/*
 + * linux-9932: HDR10+ (CB1 linux-9920/9940/9941, ported to YBLOD's 7.3).
