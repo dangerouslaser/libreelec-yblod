@@ -79,7 +79,7 @@ and -59 (the render code's strings by their new ids).
  create mode 100644 xbmc/utils/DVRenderUsage.h
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index ede07a7..b27330b 100644
+index 3a51c81..eebda63 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
 @@ -18266,7 +18266,6 @@ msgctxt "#34118"
@@ -90,7 +90,7 @@ index ede07a7..b27330b 100644
  #empty strings from id 34114 to 34119
  #34119 reserved for future use
  
-@@ -25968,3 +25967,406 @@ msgstr ""
+@@ -25993,3 +25992,406 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
@@ -480,7 +480,7 @@ index ede07a7..b27330b 100644
 +
 +#: system/settings/settings.xml
 +msgctxt "#45122"
-+msgid "How videos with HDR10+ are played. Native HDR10+: as Kodi plays them (HDR10; YBLOD does not pass HDR10+ through in this release). Dolby Vision: the TV gets them as Dolby Vision Profile 8.1, with Dolby Vision metadata made for each picture from its HDR10+ (brightness levels L1 and L6; the HDR10+ curve and its trims are not translated, so the TV's own Dolby Vision mapping replaces them). A video whose HDR10+ cannot be represented (several processing windows, no usable peak) plays as HDR10. Dolby Vision output only. Applies to the next video."
++msgid "How videos with HDR10+ are played. Native HDR10+: as Kodi plays them (HDR10; YBLOD does not pass HDR10+ through in this release). Dolby Vision: the TV gets them as Dolby Vision Profile 8.1, with Dolby Vision metadata made for each picture from its HDR10+ (brightness levels L1 and L6; the HDR10+ curve and its trims are not translated, so the TV's own Dolby Vision mapping replaces them). A video whose HDR10+ cannot be represented (several processing windows) plays as HDR10. Dolby Vision output only. Applies to the next video."
 +msgstr ""
 +
 +#: system/settings/settings.xml
@@ -1317,7 +1317,7 @@ index 0000000..691c40a
 +};
 +} // namespace DVBRIDGE
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 6256fb3..c0812b6 100644
+index c89d34c..87c7bce 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -7,6 +7,9 @@
@@ -1330,7 +1330,7 @@ index 6256fb3..c0812b6 100644
  
  #include "DVDCodecs/DVDCodecUtils.h"
  #include "DVDDemuxers/DVDDemux.h"
-@@ -1425,6 +1428,9 @@ void CVideoPlayer::CheckBetterStream(CCurrentStream& current, CDemuxStream* stre
+@@ -1435,6 +1438,9 @@ void CVideoPlayer::CheckBetterStream(CCurrentStream& current, CDemuxStream* stre
  
  void CVideoPlayer::Prepare()
  {
@@ -1855,7 +1855,7 @@ index 7413770..2690c94 100644
 +  unsigned int m_nextRefresh{0};
  };
 diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
-index b36bbe1..61e467d 100644
+index 40894a7..c7993d7 100644
 --- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
 +++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
 @@ -18,6 +18,9 @@
@@ -1868,7 +1868,7 @@ index b36bbe1..61e467d 100644
  #include "guilib/GUIComponent.h"
  #include "guilib/GUIWindowManager.h"
  #include "guilib/StereoscopicsManager.h"
-@@ -702,6 +705,14 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+@@ -708,6 +711,14 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
        return true;
      case VIDEOPLAYER_HDR_DETAIL:
        value = m_videoInfo.hdrDetail;

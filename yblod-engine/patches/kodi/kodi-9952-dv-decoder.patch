@@ -105,7 +105,7 @@ index 07a0b78..955f40d 100644
 +  target_link_libraries(${CORE_LIBRARY} PRIVATE dvbridge_core)
 +endif()
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
-index 62faf20..9cf6f1b 100644
+index 429551d..3ac366c 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
 @@ -31,6 +31,43 @@
@@ -152,7 +152,7 @@ index 62faf20..9cf6f1b 100644
  
  extern "C" {
  #include <libavcodec/defs.h>
-@@ -337,6 +374,29 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+@@ -347,6 +384,29 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
  
    m_hints = hints;
    m_options = options;
@@ -182,7 +182,7 @@ index 62faf20..9cf6f1b 100644
  
    const int doviProfile = hints.dovi.dv_profile;
    m_exportDoviRpu =
-@@ -428,6 +488,26 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+@@ -438,6 +498,26 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
      }
    }
  
@@ -209,7 +209,7 @@ index 62faf20..9cf6f1b 100644
    // advanced setting override for skip loop filter (see avcodec.h for valid options)
    //! @todo allow per video setting?
    int iSkipLoopFilter = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_iSkipLoopFilter;
-@@ -480,11 +560,49 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+@@ -490,11 +570,49 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
  
    m_dropCtrl.Reset(true);
    m_eof = false;
@@ -259,7 +259,7 @@ index 62faf20..9cf6f1b 100644
    av_frame_free(&m_pFrame);
    av_frame_free(&m_pDecodedFrame);
    av_frame_free(&m_pFilterFrame);
-@@ -639,6 +757,11 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
+@@ -649,6 +767,11 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
    }
  
    int ret = avcodec_send_packet(m_pCodecContext, avpkt);
@@ -271,7 +271,7 @@ index 62faf20..9cf6f1b 100644
  
    //! @todo: properly handle avpkt side_data. this works around our improper use of the side_data
    // as we pass pointers to ffmpeg allocated memory for the side_data. we should really be allocating
-@@ -675,7 +798,188 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
+@@ -685,7 +808,188 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
    return true;
  }
  
@@ -460,7 +460,7 @@ index 62faf20..9cf6f1b 100644
  {
    if (!m_startedInput)
    {
-@@ -976,8 +1280,82 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
+@@ -986,8 +1290,82 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
    return true;
  }
  
@@ -510,7 +510,7 @@ index 62faf20..9cf6f1b 100644
 +  }
 +  if (m_dvHDR10Plus == HDR10PlusToDV::Untried)
 +  {
-+    // Not representable (several windows, no usable peak) or malformed: plain HDR10 for the title.
++    // Not representable (several windows) or malformed: plain HDR10 for the title.
 +    m_dvHDR10Plus = HDR10PlusToDV::Plain;
 +    picture->doviMetadata.Reset();
 +    CLog::Log(LOGWARNING, "HDR10+ to Dolby Vision: not possible for this title ({}); it plays as HDR10",
@@ -543,7 +543,7 @@ index 62faf20..9cf6f1b 100644
    m_started = false;
    m_startedInput = false;
    m_interlaced = false;
-@@ -1192,7 +1570,23 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+@@ -1202,7 +1580,23 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
    {
      pVideoPicture->displayMetadata = *(AVMasteringDisplayMetadata *)sd->data;
      pVideoPicture->hasDisplayMetadata = true;
@@ -567,7 +567,7 @@ index 62faf20..9cf6f1b 100644
    else if (m_hints.masteringMetadata)
    {
      pVideoPicture->displayMetadata = *m_hints.masteringMetadata.get();
-@@ -1203,7 +1597,18 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+@@ -1213,7 +1607,18 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
    {
      pVideoPicture->lightMetadata = *(AVContentLightMetadata *)sd->data;
      pVideoPicture->hasLightMetadata = true;
@@ -586,7 +586,7 @@ index 62faf20..9cf6f1b 100644
    else if (m_hints.contentLightMetadata)
    {
      pVideoPicture->lightMetadata = *m_hints.contentLightMetadata.get();
-@@ -1235,14 +1640,26 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+@@ -1245,14 +1650,26 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
            m_hints.dovi.dv_profile, m_hints.dovi.dv_bl_signal_compatibility_id, std::move(rpu)});
    }
  
@@ -613,7 +613,7 @@ index 62faf20..9cf6f1b 100644
  
        if (hdr != nullptr && hdr->el_spatial_resampling_filter_flag == 1 &&
            hdr->disable_residual_flag == 0)
-@@ -1273,8 +1690,19 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+@@ -1283,8 +1700,19 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
          pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10PLUS;
        else
          pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
@@ -633,7 +633,7 @@ index 62faf20..9cf6f1b 100644
  
    if (pVideoPicture->iRepeatPicture)
      pVideoPicture->dts = DVD_NOPTS_VALUE;
-@@ -1580,4 +2008,3 @@ IHardwareDecoder* CDVDVideoCodecFFmpeg::GetHWAccel()
+@@ -1590,4 +2018,3 @@ IHardwareDecoder* CDVDVideoCodecFFmpeg::GetHWAccel()
  {
    return m_pHardware;
  }
@@ -776,7 +776,7 @@ index 0000000..5da577a
 +}
 +} // namespace DVHDR10PlusToDovi
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
-index 659e2ec..2aa21c8 100644
+index c9606bf..df85907 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
 @@ -26,6 +26,9 @@
@@ -822,7 +822,7 @@ index 9a16cd3..2ee71f9 100644
 +  target_include_directories(dvddemuxers PRIVATE ${CMAKE_SOURCE_DIR}/tools/dvbridge)
 +endif()
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
-index 1f298af..d795ab7 100644
+index edb7c2d..63ada73 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
 @@ -9,6 +9,14 @@
@@ -840,7 +840,7 @@ index 1f298af..d795ab7 100644
  #include "DVDInputStreams/DVDInputStream.h"
  #ifdef HAVE_LIBBLURAY
  #include "DVDInputStreams/DVDInputStreamBluray.h"
-@@ -1417,8 +1425,43 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
+@@ -1420,8 +1428,43 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
        ret = -1;
      }
      else
