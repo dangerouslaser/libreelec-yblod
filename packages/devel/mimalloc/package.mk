@@ -2,8 +2,8 @@
 # Copyright (C) 2022-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="mimalloc"
-PKG_VERSION="3.6.1"
-PKG_SHA256="2672e6a99d4579fb4bb32d9de0d63aa424ce600d31fbfaf06eb74d940d2e07a6"
+PKG_VERSION="3.7.2"
+PKG_SHA256="17dc88504eeb6afd06608fb3ee9ded73e1b482a8a606fbccf195a0fd3200b7eb"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/microsoft/mimalloc"
 PKG_URL="https://github.com/microsoft/mimalloc/archive/refs/tags/v${PKG_VERSION}.tar.gz"
@@ -24,4 +24,5 @@ PKG_CMAKE_OPTS_HOST="-DMI_SECURE=OFF \
                      -DMI_BUILD_TESTS=OFF \
                      -DMI_DEBUG_TSAN=OFF \
                      -DMI_DEBUG_UBSAN=OFF \
-                     -DMI_SKIP_COLLECT_ON_EXIT=OFF"
+                     -DMI_SKIP_COLLECT_ON_EXIT=OFF \
+                     -DMI_BIG_ENDIAN=OFF"

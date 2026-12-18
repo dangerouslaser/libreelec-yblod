@@ -2,8 +2,8 @@
 # Copyright (C) 2019-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="rpi-eeprom"
-PKG_VERSION="b6864741f2a5e056e2b8ce25044a9569a0f32604"
-PKG_SHA256="941df8657c8f8db86bff6793b94c18d34e12b26a4e0e97ad8c62ef8f5de3a9f4"
+PKG_VERSION="21f50c3f080d2429ecb0d29f5a428ebb6c234dc8"
+PKG_SHA256="167065aa6da2f6ae56f9a07f8a76412e48cdd3fc6337461247ff712213ca3cf5"
 PKG_LICENSE="BSD-3-Clause"
 PKG_SITE="https://github.com/raspberrypi/rpi-eeprom"
 PKG_URL="https://github.com/raspberrypi/rpi-eeprom/archive/${PKG_VERSION}.tar.gz"
@@ -32,6 +32,10 @@ makeinstall_target() {
 
         mkdir -p ${DESTDIR}/${_basedir}
           cp -PRv ${_dir}/recovery.bin ${DESTDIR}/${_basedir}
+
+          if [ -f "${_dir}/recovery.dat" ]; then
+            cp -PRv ${_dir}/recovery.dat ${DESTDIR}/${_basedir}
+          fi
 
           # Bootloader SPI
           PKG_FW_FILE="$(ls -1 /${_dir}/pieeprom-* 2>/dev/null | tail -1)"
