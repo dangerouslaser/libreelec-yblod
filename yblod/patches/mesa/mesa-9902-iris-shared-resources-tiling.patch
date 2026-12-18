@@ -1,0 +1,35 @@
+From a2dd41eb6fdec77b05db3d4ca4bd8f5f7882496a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tapani=20P=C3=A4lli?= <tapani.palli@intel.com>
+Date: Wed, 9 Dec 2026 19:47:45 +0200
+Subject: [PATCH] iris: remove unsupported tiling flags for shared resources
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Cc: mesa-stable
+Ref: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46964
+Signed-off-by: Tapani Pälli <tapani.palli@intel.com>
+Tested-by: Valentine Burley <valentine.burley@collabora.com>
+Tested-by: Piero Biagini <biagini93@ik.me>
+Reviewed-by: Nanley Chery <nanley.g.chery@intel.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47286>
+---
+ src/gallium/drivers/iris/iris_resource.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/gallium/drivers/iris/iris_resource.c b/src/gallium/drivers/iris/iris_resource.c
+index 7a61c38ab133..2ed02d773b9a 100644
+--- a/src/gallium/drivers/iris/iris_resource.c
++++ b/src/gallium/drivers/iris/iris_resource.c
+@@ -882,6 +882,8 @@ iris_resource_configure_main(const struct iris_screen *screen,
+       tiling_flags = ISL_TILING_LINEAR_BIT;
+    } else if (templ->bind & PIPE_BIND_SCANOUT) {
+       tiling_flags = ISL_TILING_X_BIT;
++   } else if (templ->bind & PIPE_BIND_SHARED) {
++      tiling_flags = ~ISL_TILING_STD_64KB_MASK;
+    } else {
+       tiling_flags = ISL_TILING_ANY_MASK;
+ 
+-- 
+GitLab
+

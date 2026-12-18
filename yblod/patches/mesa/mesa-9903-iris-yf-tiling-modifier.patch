@@ -1,0 +1,32 @@
+From c6351feafe91da5f1d7fc27aef3e9fb84bab888c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tapani=20P=C3=A4lli?= <tapani.palli@intel.com>
+Date: Tue, 15 Dec 2026 10:25:33 +0200
+Subject: [PATCH] iris: add Yf tiling to modifier mapping for iris resources
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Cc: mesa-stable
+Signed-off-by: Tapani Pälli <tapani.palli@intel.com>
+Reviewed-by: Nanley Chery <nanley.g.chery@intel.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47452>
+---
+ src/gallium/drivers/iris/iris_resource.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/gallium/drivers/iris/iris_resource.c b/src/gallium/drivers/iris/iris_resource.c
+index 2ed02d773b9a..4d47e7e777af 100644
+--- a/src/gallium/drivers/iris/iris_resource.c
++++ b/src/gallium/drivers/iris/iris_resource.c
+@@ -1902,6 +1902,8 @@ iris_resource_get_param(struct pipe_screen *pscreen,
+          switch (res->surf.tiling) {
+          case ISL_TILING_4:      *value = I915_FORMAT_MOD_4_TILED; break;
+          case ISL_TILING_Y0:     *value = I915_FORMAT_MOD_Y_TILED; break;
++         case ISL_TILING_SKL_Yf: FALLTHROUGH;
++         case ISL_TILING_ICL_Yf: *value = I915_FORMAT_MOD_Yf_TILED; break;
+          case ISL_TILING_X:      *value = I915_FORMAT_MOD_X_TILED; break;
+          case ISL_TILING_LINEAR: *value =  DRM_FORMAT_MOD_LINEAR;  break;
+          default:
+-- 
+GitLab
+
