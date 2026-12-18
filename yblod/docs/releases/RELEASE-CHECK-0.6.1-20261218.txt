@@ -1,0 +1,175 @@
+YBLOD 0.6.1 validation
+
+Build source: main at 39bd861ad914e223f23ecd18fcd9b796c362c0ab (tree f0e57fcf), the merge of pull
+request 43 (update/le-20261218 at 91ab882f93). The images were built from it (BUILD_ID
+39bd861ad914e223f23ecd18fcd9b796c362c0ab). Checked on 2026-12-18.
+
+Changes since 0.6.0 (2cc291a0c5), 8 commits of YBLOD's own on a merge of 560 LibreELEC commits:
+- LibreELEC master a47a24ccf6 (2026-12-18): Kodi Piers 3a61251b (22.0 RC2 plus 301 commits), Linux
+  7.4-rc7 (LibreELEC's recipe, from git.kernel.org; 0.6.0 pinned 7.4-rc3 itself), Mesa 26.3.2,
+  FFmpeg 9.0.3, media-driver 26.4.4, LLVM 23.1.8, NVIDIA 580.196.11, Python 3.14.11. The record of
+  the merge, its two conflicts and the rebased patches is yblod/docs/RESYNC-20261218.txt.
+- Kodi: the series rebased onto 3a61251b (32 patch files; six written again). New kodi-9969: the
+  demuxer reads the first video packet at open and marks an HDR10+ stream, so a title that will
+  play as Dolby Vision gets its Dolby Vision signal in the refresh rate change (one HDMI mode
+  change) instead of after it (two).
+- yblod-engine: yb_hdr10plus_to_dovi() converts an HDR10+ picture without MaxSCL, with the 99.98 %
+  percentile of its distribution as the peak; such a title was refused and played as HDR10.
+- Linux: the 14 patches kept; linux-9932's context refreshed for 7.4-rc7. nvidia-9900 dropped.
+- Mesa: mesa-9900 to mesa-9903, four iris commits of Mesa's main branch (96f6be46e824,
+  edfc63e7283f, a2dd41eb6fde, c6351feafe91); see Findings 1.
+- Bench harness: a thermal zone without a reading is skipped (not in the image).
+
+Images
+Built on the build host in the noble build container (yblod/tools/build.sh, DEVICE=Generic), in
+one tree, four times:
+- 0.7.0-dev1 (319a0eb682), 12:53:49-14:07:56, both editions: the full build on the new base (the
+  toolchain, LLVM, Mesa, the kernel, Kodi and the engine among it). No failure.
+- 0.7.0-dev2 (82d587aacd): the kernel again for linux-9932's refreshed context.
+- 0.7.0-dev3 (ec7e8cd744), 15:04:02-15:05:56: Mesa again with the four patches (unpacked again,
+  the patches applied, host and target built), nothing else.
+- 0.6.1 (39bd861ad9), standard 16:02:40-16:03:35, LG 16:03:36-16:04:31: no package built, every
+  one of the 350 from its stamp; the tree had no tracked changes and link-patches.sh printed
+  "patch links OK". Between dev3 and 39bd861ad9 only two documents and the bench harness differ.
+- SYSTEM of 0.6.1-lg compared with 0.7.0-dev3-lg file by file (15471 entries each): etc/issue,
+  etc/os-release and etc/release (the version and BUILD_ID) and one line's position in Kodi's
+  addon-manifest.xml differ; usr/cache/shadow could not be read (mode 000; its salt is new in
+  every build). KERNEL is byte-identical (e31e2a1a). So the checks made on dev3 are checks of the
+  release's binaries. The standard and LG editions differ in the same version files, the manifest
+  and the LG edition's two add-ons (repository.dangerouslaser, service.webostv); same KERNEL.
+- In the image: libdv_engine_vk.so.1 9d650bbc (both editions), kodi.bin 18498817,
+  libgallium-26.3.2.so 12fad482.
+
+Assets (SHA256)
+  LibreELEC-Generic.x86_64-13.0-yblod-0.6.1.tar
+    df80e3fe8692eb6e1c32144d8cf5caac5eb3258f618965a055ae3da9bac49ef7
+  LibreELEC-Generic.x86_64-13.0-yblod-0.6.1.img.gz
+    ca6e04ea9944bd1fb7abe3cc22094347f5837eb1d6ea05263d20f50704dc8a1a
+  LibreELEC-Generic.x86_64-13.0-yblod-0.6.1-lg.tar
+    aca64ddd3d98bd3a26aca3ac1c94d4e46b548aca547c68175d2d21d7759dbab6
+  LibreELEC-Generic.x86_64-13.0-yblod-0.6.1-lg.img.gz
+    4f545a70402cd78d5e52e4b6772372153d747504d2bbf411a5460ff662e02b16
+  yblod-0.6.1-playback-sources.tar.gz
+    7f9dcd44f3e4c871be8ce6e40bdb85bce19e31c22f0879ad7a6303ba1cb7aa12
+  KERNEL e31e2a1ab3ffd0ea870cdfe1cdd017273e63ec603a0a9dbed2df71871a0fed6a (both editions)
+  SYSTEM 43455ad6f93cac6cb31c1ad0263110ebcc53c8b753f58c6e52c1c22ada4be269 (standard)
+  SYSTEM 8f36033c89b427033ef3532cb21b32bbdae8a5778f7092210ebefc98fd622cc1 (LG)
+
+Source checks
+- Patches: scripts/unpack applied every LibreELEC and YBLOD patch to kodi, linux, ffmpeg, mesa,
+  nvidia and LibreELEC-settings. LibreELEC's three and YBLOD's 14 kernel patches apply to a fresh
+  7.4-rc7 tree with GNU patch --fuzz=0; each of the 32 Kodi patch files, applied with --fuzz=0 to
+  the tree of the rebased commit before it, gives that commit's tree.
+- Engine (the harness's build of the same source, not the image's library): 50 of 50 tests, the
+  golden pictures identical (102 hashes, and the 18 of the FLIP_Y twins), so the Dolby Vision,
+  HDR10, HDR10+ and SDR outputs are what 0.6.0's were on the reference clips. Two cuts of Alien
+  (1979), 200 pictures, all MaxSCL 0: 200 of 200 converted (0.6.0's code refuses each).
+- kodi-9969's HDR10+ detection, compiled alone with Kodi's SEI parser under the address and
+  undefined-behaviour sanitizers: HDR10+ found in the first packets of Matroska, MP4 (hvcC), a raw
+  HEVC stream and a transport stream; none in an HLG file; no sanitizer report.
+
+Hardware
+One machine: an Intel N150 (Alder Lake-N graphics, 8086:46d4) with an LG CX behind a Denon AV
+receiver, the LG edition, booted as a bench profile beside the owner's installation. QMS off
+(/sys/module/i915/parameters/qms N), Kodi's Variable refresh rate off, the Estuary skin,
+passthrough audio, films over NFS. Every result is from Kodi's log, the engine's GPU timing, the
+kernel's flip trace and the connector's state. Nobody watched the television.
+
+Release image (0.6.1-lg, BUILD_ID 39bd861ad9, Linux 7.4.0-rc7): no failed unit, no kernel error
+line, the engine's pipeline cache of dev3 taken as it was (1 s).
+- HDR10+ as Dolby Vision (HDR10+ videos: Dolby Vision): Fast X, Alien (1979) and Alien resumed 30
+  minutes in. Each: "the first picture of video stream 0 carries HDR10+ (1 packets read ahead)",
+  one "DVBridge signal committed ... dv=1" with "startup signal established before display reset"
+  0.56 to 0.57 s after OpenFile and no commit before it, "the title plays as Dolby Vision
+  Profile 8.1" (Alien: "L1 partly estimated"), the engine started, 0 dropped and 0 skipped
+  frames in 22 s. (0.6.0 was not run for this today. By its code it commits HDR10 with the
+  refresh rate change and Dolby Vision at the first picture, and refuses a picture without
+  MaxSCL, so Alien plays as HDR10: the two reports.)
+- Controls: 28 Years Later (Dolby Vision) starts with its one dv=1 change 0.60 s after the open,
+  as before. Alien: Covenant (HDR10): "has no HDR10+", plays as HDR10 through Kodi's own path.
+  Fast X with HDR10+ videos at its default (Native HDR10+): no probe, plays as HDR10.
+- GUI raster: "Private native GUI raster shared with the Vulkan engine: 3840x2160
+  modifier=0x100000000000002" at every Dolby Vision start, never "no shared buffer";
+  gbm_bo_create(ABGR8888, GBM_BO_USE_RENDERING) reports that modifier to a test program.
+- The harness's checks (yblod/tools/bench/checks.py):
+  - OSD and subtitles, 1917: pass. Frames that scanned the GUI again, of the frames profiled:
+    plain 0 of 240, OSD open 247 of 480, closed 0 of 360, subtitle on 10 of 480 (0.5.0: 0, 243
+    of 480, 0, 10 of 480). Flips with the OSD open: 514 in 24 s (21.4 a second), 62 of them late;
+    every flip on time in the other phases but one of 455 after two quick OSD toggles.
+  - OSD and subtitles, Gemini Man: pass. OSD open 48 of 720 frames scanned again, 718 flips in
+    24 s (29.9 a second, every second refresh); with a subtitle on 44.4 a second (0.6.0: 31.5);
+    plain and closed 59.9 a second, every gap 1.
+  - Seeks, 1917 and Saving Private Ryan (+30 s, -30 s, +10 min, -10 min, both chapter seeks,
+    absolute, -10 s): pass. 0 or 1 flip of 210 to 216 off cadence after each, no surface pool
+    reset, no error line.
+  - Pause: 30 s paused 0 flips and 0.0 % GPU, 2.6 to 2.9 W package, on all four films; first
+    flip 42 to 133 ms after resume, every gap 1 afterwards. The frame steps fail the check as
+    on 0.6.0 (Findings 2).
+  - 24p on the menu's 60 Hz mode, 1917: pass. 59.999 Hz, 23.978 pictures a second, flip gaps
+    3 2 3 2 (726 and 719), 0 dropped, 0 skipped, 17.57 ms GPU a picture.
+  - Titles in a row (SDR, 1917, Alien as HDR10, Gemini Man, SDR, 28 Years Later, Saving Private
+    Ryan, 1917 opened over it): pass. Every title on cadence, the engine only for the Dolby
+    Vision titles, 0 dropped and 0 skipped, one surface pool reset where 1917 opens over a
+    playing title (as in 0.5.0), no error line.
+- Plain playback, 60 s each, GPU render time a displayed picture (bench.py, scenario A, one
+  pass; 0.6.0 measured the same way on the same machine the same afternoon):
+    1917 (P7 FEL)                 0.6.0 17.27 ms   0.6.1 17.67 ms
+    Saving Private Ryan (P7 FEL)  0.6.0 23.08 ms   0.6.1 23.04 ms
+    28 Years Later (P8.1)         0.6.0  7.67 ms   0.6.1  7.80 ms
+    Gemini Man (P7 MEL, 60p)      0.6.0  6.75 ms   0.6.1  6.69 ms
+  Every flip on time and 0 dropped, 0 skipped in all eight passes. One pass each: differences of
+  this size are within what repeats of one image show.
+- Kodi's log over the whole session on the release image: no error line. Kernel log: none of the
+  harness's error patterns.
+
+Development images, same day (dev1 has the release's Kodi and engine without the Mesa patches;
+dev3 is the release but for its version):
+- dev1, HDR10+ as Dolby Vision: Fast X and Alien from the start, and both resumed (25 and 30
+  minutes in): the Dolby Vision signal 0.3 to 1.1 s after the open, one mode change, 0 dropped
+  and 0 skipped frames.
+- dev1, Colour range: the connector's Broadcast RGB is 2, 1 and 0 for Limited, Full and Auto
+  after the next drawn frame (the property is committed with a frame; an idle home screen draws
+  none); with Limited set, a Dolby Vision film plays with the tunnel's Full and Limited is back
+  when it stops.
+- dev1 and 0.6.0 against dev3, the OSD check: see Findings 1.
+
+Findings
+1. The GUI raster was not shared with the engine on Intel (0.6.0's finding 6, its cause unknown
+   then). Mesa 26.3's ISL prefers a 64 KB tiling when it costs at most 10 % more memory, and iris
+   let a buffer from gbm_bo_create() without a modifier list take it (Ys on this GPU). Ys has no
+   DRM modifier: iris_resource_get_param() fails, iris_resource_get_handle() hands on an
+   uninitialised value and gbm_bo_get_modifier() returns it (a stack address from a test
+   program, 0x2 in Kodi). eglCreateImageKHR refuses it (EGL_BAD_MATCH), Kodi logs "Private native
+   GUI raster: no shared buffer" and the engine copies the raster for every frame with the GUI
+   on it. Measured on the N150 (flips per second with the OSD open, over 24 s; the engine's GPU
+   time for a picture):
+     1917 (24p, FEL):   0.5.0 21.2             0.6.0 12.0 (33.4 ms)   dev1 12.0 (33.1 ms)
+                        dev3 21.1 (24.3 ms)    0.6.1 21.4 (24.5 ms)
+     Gemini Man (60p):  0.6.0 20.0 (25.9 ms)   dev1 20.0 (25.9 ms)
+                        dev3 29.9 (17.5 ms)    0.6.1 29.9 (17.5 ms)
+   With the OSD closed again every image is on cadence (17.4 to 17.8 ms and 6.7 ms). On dev1 the
+   same copy put 23 to 28 of about 188 flips off cadence after every seek in Saving Private Ryan
+   (the seek bar; dev3: 0 or 1 of 215), and a subtitle cost 5 flips in 24 s. With mesa-9900 to
+   mesa-9903 the buffer is Y-tiled (modifier 0x100000000000002, as 0.4.1 logged), Kodi logs
+   "Private native GUI raster shared with the Vulkan engine" and the checks pass. Mesa's main
+   branch has the four commits; 26.3.2 does not. AMD was not affected (0.6.0's record: shared at
+   every start).
+2. Frame step while paused. The harness's check counts a flip for each of ten steps and fails on
+   every film, on 0.6.0 too: the first two or three steps and one later step flip nothing while
+   the position moves each time (1917 on 0.6.0 and here 0 0 0 1 1 1 0 1 1 1; Gemini Man on 0.6.0
+   0 1 1 1 0 1 1 1 1 1, here 0 0 1 1 1 0 1 1 1 1). 0.5.0's record has this for 24p as an oddity
+   and one flip per step at 60p. Not new in this release, not fixed, in the notes.
+3. The bench harness stopped on a thermal zone without a reading (iwlwifi with its interface
+   down, on one boot). Fixed in the harness.
+
+Limits
+- One machine, one television, Intel only. Nothing here ran on AMD or NVIDIA graphics or on
+  another Intel generation: the kernel's amdgpu patches (linux-9920, 9922 to 9925, 9932) were
+  applied to 7.4-rc7 and compiled, and the Mesa patches touch iris only.
+- The television was not watched: a mode change is the kernel's commit in Kodi's log, not the
+  TV's lock time, and no picture was judged.
+- The CPU load reported with the slow HDR10+ start was not reproduced and is not explained.
+- The OSD's static HDR10 to Dolby Vision choice still starts with two mode changes (not changed).
+- Colour range was checked at the connector property, not at the display.
+- The engine tests ran on the harness's build of the source, not on the image's library.
+- QMS and Variable refresh rate were off throughout, by the owner's decision of 2026-11-19.

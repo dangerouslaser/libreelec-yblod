@@ -1,0 +1,31 @@
+YBLOD 0.6.1 is a maintenance release. It fixes two problems with HDR10+ videos played as Dolby Vision that were reported after 0.6.0, fixes a slowdown on Intel graphics in 0.6.0 whenever the OSD, the seek bar or a subtitle was drawn over a Dolby Vision film, and moves to LibreELEC master of 2026-12-18 (a newer Kodi 22 snapshot, Linux 7.4-rc7, Mesa 26.3.2). The engine's pictures are unchanged: its Dolby Vision, HDR10, HDR10+ and SDR outputs are byte-identical to 0.6.0 on the reference clips.
+
+HDR10+ videos as Dolby Vision (setting HDR10+ videos: Dolby Vision)
+- These videos now start with one HDMI mode change instead of two. In 0.6.0 the TV was first switched to HDR10 at the film's refresh rate and then again to Dolby Vision when the first picture arrived, so the start was slow (about 8 seconds in the report). YBLOD now reads the first picture when the file is opened and switches straight to Dolby Vision. On the test machine the Dolby Vision signal is set 0.3 to 1.1 seconds after the file opens; the time the TV needs to lock on comes on top of that.
+- Films whose HDR10+ metadata has no scene maximum (MaxSCL 0 in every picture; Alien, 1979, is one) are now converted. In 0.6.0 they played as HDR10. Their peak is estimated from the brightness distribution the metadata does carry.
+- The CPU load reported with the slow start was not seen in testing and is not explained. If it is still there, please report it with the log.
+
+Intel graphics: slowdown with the OSD open
+- In 0.6.0 a Dolby Vision film slowed down on Intel graphics whenever Kodi drew over it: the OSD, the seek bar after a seek, subtitles, notifications. On an Intel N150 a 24p film with an enhancement layer fell from 24 to about 12 pictures a second with the OSD open, and a 60p film to about 20.
+- The cause is a fault in Mesa 26.3: Kodi could no longer share its menu picture with the engine, which then copied it for every frame. 0.6.1 carries the four fixes from Mesa's development branch. The same 24p film now shows about 21 pictures a second with the OSD open, as 0.5.0 did, and the 60p film about 30.
+- AMD graphics were not affected.
+
+Colour range
+- Kodi has a new setting, Settings > System > Display > Colour range (Auto, Full, Limited), in place of Use limited colour range. It sets the range of the HDMI output and tells the display, which the old setting did not (the change asked for on the forum, xbmc pull request 30099). Use limited colour range, if it was on, becomes Limited.
+- The engine's Dolby Vision, HDR10 and HDR10+ outputs set full range themselves while a film plays and put your setting back when it stops, as before.
+
+Base
+- LibreELEC master of 2026-12-18: Kodi 22 from its Piers branch (301 commits after RC2; still not a final release), Mesa 26.3.2, FFmpeg 9.0.3, Intel media driver 26.4.4, NVIDIA driver 580.196.11.
+- Linux 7.4-rc7 (0.6.0: 7.4-rc3), still a release candidate. It is LibreELEC's own kernel choice now.
+
+Known issues
+- This release was run on one machine: an Intel N150 with an LG CX behind a Denon AV receiver, with QMS and Variable refresh rate off. The results come from Kodi's log and the state of the HDMI output; nobody watched the screen. It has not been run on AMD graphics, on other Intel generations or on NVIDIA. The AMD kernel changes were carried over to 7.4-rc7 and compile, no more.
+- Frame step while a film is paused: the first two or three steps move the position but show no new picture. Known for 24p films since 0.5.0; 60p films do it too in 0.6.0 and 0.6.1.
+- Playing a plain HDR10 film as Dolby Vision (Output mode in the video OSD) still starts with two mode changes.
+- With the OSD open a 24p film with an enhancement layer still shows about 21 of its 24 pictures a second on an N150, as in 0.5.0.
+- All 0.6.0 known issues still apply.
+
+Install
+Update from your edition's channel (yblod-13.0 or yblod-lg-13.0), or put the .tar of your edition in /storage/.update/; the .img.gz is for a fresh installation. Settings are kept. See the attached validation report and SHA256SUMS.
+
+All 0.2.2 notes and known limitations still apply: https://github.com/dangerouslaser/libreelec-yblod/releases/tag/yblod-0.2.2
