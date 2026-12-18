@@ -451,8 +451,12 @@ int dvvk_hdr10plus_packet(dvvk_engine *, uint64_t ticket, uint32_t flags, dvvk_h
  * weight are not translated (info says when the source had them); L3 is
  * neutral, i.e. absent (CM2.9): dvvk_plan_in.dm_options' CM4.0 modes can
  * still append the neutral CM4 blocks. The pixels are the decoded ones.
+ * A single window without MaxSCL (0, as in videos whose distribution alone
+ * describes them) takes its distribution's highest percentile (99.98 %) as
+ * the peak (info: max estimated); without that either (a black picture) its
+ * metadata is dvvk_hdr10_to_dovi's, without L1 (info's L1 and fields are 0).
  * Returns 0 and *out_size; -1 invalid input (malformed HDR10+, NULL); -2 not
- * representable (several windows, no usable peak): play it as HDR10+/HDR10;
+ * representable (several windows): play it as HDR10+/HDR10;
  * -3 capacity too small (*out_size: the size needed; DVVK_HDR10PLUS_DOVI_BYTES
  * always suffices). */
 typedef struct {

@@ -277,6 +277,20 @@ static const AVDynamicHDRPlus *t35_header(const AVDynamicHDRPlus *m, AVDynamicHD
     return copy;
 }
 
+/* m with its distribution's highest percentile as each MaxSCL; 0 without one. */
+static int percentile_peak(const AVDynamicHDRPlus *m, AVDynamicHDRPlus *copy)
+{
+    const AVHDRPlusColorTransformParams *w = &m->params[0];
+    const unsigned n = w->num_distribution_maxrgb_percentiles;
+    if (n < 1 || n > 15 || w->distribution_maxrgb[n - 1].percentile.num <= 0 ||
+        w->distribution_maxrgb[n - 1].percentile.den <= 0)
+        return 0;
+    *copy = *m;
+    for (unsigned c = 0; c < 3; c++)
+        copy->params[0].maxscl[c] = w->distribution_maxrgb[n - 1].percentile;
+    return 1;
+}
+
 int yb_hdr10plus_to_dovi(const void *hdr10plus, size_t size, const dvvk_hdr10_static *hdr10, const void *previous,
                          void *out, size_t capacity, size_t *out_size, dvvk_hdr10plus_dovi_info *info)
 {
@@ -286,12 +300,33 @@ int yb_hdr10plus_to_dovi(const void *hdr10plus, size_t size, const dvvk_hdr10_st
     AVDynamicHDRPlus source_copy, previous_copy;
     const AVDynamicHDRPlus *source = t35_header(hdr10plus, &source_copy);
     previous = t35_header(previous, &previous_copy);
-    struct cb1_hdr10plus_dovi_result result;
+    /* A single window without MaxSCL (0) has no peak for CB1's L1, which CB1
+     * leaves to its image estimate. Many videos carry no MaxSCL in any
+     * picture (their distribution alone describes them), and Kodi decides
+     * on a title's first picture. The peak is then the distribution's
+     * highest percentile (99.98 %), CB1's method otherwise; a picture
+     * without that either (black) takes the video's static metadata, as an
+     * HDR10 picture does (yb_hdr10_to_dovi). */
+    struct cb1_hdr10plus_dovi_result result = {0};
+    AVDynamicHDRPlus peak_copy;
+    int measured = 1;
     switch (cb1_hdr10plus_dovi_describe(&result, source, NULL)) {
     case CB1_HDR10PLUS_DOVI_OK:
         break;
     case CB1_HDR10PLUS_DOVI_UNSUPPORTED:
-        return -2;
+        if (source->num_windows != 1)
+            return -2;
+        if (percentile_peak(source, &peak_copy) &&
+            cb1_hdr10plus_dovi_describe(&result, &peak_copy, NULL) == CB1_HDR10PLUS_DOVI_OK) {
+            result.source_fields &= ~(unsigned)CB1_HDR10PLUS_DOVI_MAX;
+            result.estimated_fields |= CB1_HDR10PLUS_DOVI_MAX;
+            break;
+        }
+        measured = 0;
+        result = (struct cb1_hdr10plus_dovi_result){
+            .untranslated_curve = source->params[0].tone_mapping_flag != 0,
+            .untranslated_saturation = source->params[0].color_saturation_mapping_flag != 0};
+        break;
     default:
         return -1;
     }
@@ -299,7 +334,7 @@ int yb_hdr10plus_to_dovi(const void *hdr10plus, size_t size, const dvvk_hdr10_st
     const uint16_t l1[3] = {l->l1_min, l->l1_max, l->l1_avg};
     const int refresh = !previous || !cb1_hdr10plus_dovi_same_scene(previous, source);
     unsigned pq[2];
-    int status = write_dovi(hdr10, l1, l9_index(hdr10, -1), refresh, out, capacity, out_size, pq);
+    int status = write_dovi(hdr10, measured ? l1 : NULL, l9_index(hdr10, -1), refresh, out, capacity, out_size, pq);
     if (status)
         return status;
     if (info) {

@@ -367,6 +367,19 @@ and `--l8-target N`, which retargets a stream's L8 trims for a test).
 Accuracy and cost:
 [OUTPUT-MODES.md](../docs/intel-dv/OUTPUT-MODES.md#player-led-dolby-vision-and-hdr10-rendering-reference).
 
+**After 0.6.0** (ABI 3, layouts unchanged):
+- *HDR10+ videos without MaxSCL.* `dvvk_hdr10plus_to_dovi` answered -2 for
+  a single-window picture whose MaxSCL is 0, which CB1's
+  `cb1_hdr10plus_dovi_describe` (unchanged) leaves to an image estimate
+  YBLOD doesn't have. Kodi decides on a title's first HDR10+ picture, so
+  a video without MaxSCL in any picture (Alien, 1979: its distribution
+  alone describes it), or one that opens on black, played as HDR10 for its
+  whole length. Such a picture is now described again with its
+  distribution's highest percentile (99.98 %) as the peak, by the same CB1
+  code (info: max estimated); one without light there either gets the
+  video's static metadata (`dvvk_hdr10_to_dovi`'s: no L1). Several windows
+  are still -2.
+
 Test tools (`tools/`, not in the image): `dvvk-bench` (the engine alone,
 headless; `--flip` for Kodi's GUI framebuffer, `--el-scaler`, `--output hdr10|hdr10plus|sdr`,
 `--canvas W,H`, `--source hdr10|hlg`; SDR's `--white`, `--black`, `--gamma22`,
