@@ -22,6 +22,10 @@
  *                        FSR 1 EASU, EASU + RCAS); another number is passed
  *                        on as it is (the engine refuses it: exit 1)
  *     --scaler-from N    the upscaler from picture N on (bilinear before)
+ *     --view X,Y,W,H     the part of the picture --dest shows (dvvk_set_view's
+ *                        crop, in the picture's pixels; fractions taken)
+ *     --brightness B, --contrast C
+ *                        dvvk_set_view's (Kodi's: 0 and 1 change nothing)
  *     --overlay FILE     the overlay: raw BGRA of the canvas's size (ARGB8888 bytes, as
  *                        `ffmpeg -i shot.png -vf scale=3840:2160 -pix_fmt bgra
  *                        -f rawvideo FILE`), premultiplied; pixels inside
@@ -294,7 +298,8 @@ int main(int argc, char **argv)
 {
     int frames = 240, fel = 1, scaler = DVVK_EL_ANNEXB, have_dest = 0, desktop = 0, fp16 = 0, cb1 = 0, flip = 0;
     unsigned cm4 = 0, cm4_trigger = 0, cm4_headroom = 20, tv_peak = 0, no_l2 = 0, output = DVVK_OUTPUT_DV;
-    int hdr10plus_v0 = 0, upscaler = DVVK_SCALER_BILINEAR, scaler_from = 0;
+    int hdr10plus_v0 = 0, upscaler = DVVK_SCALER_BILINEAR, scaler_from = 0, have_view = 0;
+    dvvk_view view = {{0, 0, 0, 0}, 0.0f, 1.0f, {0, 0}};
     uint32_t last_dm_status = UINT32_MAX;
     int dump_at[MAX_DUMPS], dumps = 0, dumped = 0, metadata_frames = 2;
     const char *metadata_prefix = NULL;
@@ -361,6 +366,14 @@ int main(int argc, char **argv)
                 return fprintf(stderr, "--scaler: bilinear, easu, rcas or a number\n"), 2;
         } else if (!strcmp(argv[i], "--scaler-from") && i + 1 < argc)
             scaler_from = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--view") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%f,%f,%f,%f", &view.crop[0], &view.crop[1], &view.crop[2], &view.crop[3]) != 4)
+                return fprintf(stderr, "--view X,Y,W,H\n"), 2;
+            have_view = 1;
+        } else if (!strcmp(argv[i], "--brightness") && i + 1 < argc)
+            view.brightness = (float)atof(argv[++i]), have_view = 1;
+        else if (!strcmp(argv[i], "--contrast") && i + 1 < argc)
+            view.contrast = (float)atof(argv[++i]), have_view = 1;
         else if (!strcmp(argv[i], "--overlay") && i + 1 < argc)
             overlay_path = argv[++i];
         else if (!strcmp(argv[i], "--mode") && i + 1 < argc)
@@ -514,6 +527,8 @@ int main(int argc, char **argv)
     }
     if (upscaler && !scaler_from && dvvk_set_scaler(e, (uint32_t)upscaler))
         return fprintf(stderr, "dvvk_set_scaler failed\n"), 1;
+    if (have_view && dvvk_set_view(e, &view))
+        return fprintf(stderr, "dvvk_set_view failed\n"), 1;
     for (int i = 0; i < SLOTS; i++)
         if (dvvk_set_output(e, (uint32_t)i, out[i].fd, out[i].stride))
             return fprintf(stderr, "dvvk_set_output failed\n"), 1;

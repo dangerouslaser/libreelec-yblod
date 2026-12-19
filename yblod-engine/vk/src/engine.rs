@@ -69,6 +69,13 @@ struct PackPush {
     gui_flags: u32,     // the fused overlay: 1 invalidate the cache, 2 the shell rows bottom first
     origin: [u32; 2],   // the dispatch's first workgroup (a part of the canvas, damage.rs)
     chroma_filter: u32, // sited pack: 1 CB1's Annex B 4:2:2 filters
+    // PACK 2: the source's part the placement shows, in crop_steps a pixel
+    // (view.rs; the whole picture in steps of 1 without a crop)
+    crop: [i32; 4],
+    crop_steps: u32,
+    // view.rs: code = black + contrast * (code - black + brightness_step * brightness)
+    contrast: f32,
+    lift: [f32; 3],
 }
 
 #[repr(C)]
@@ -1063,8 +1070,12 @@ pub struct Engine {
     // has none of it): EASU's pass, its luma plane at the destination's size
     // and the pack variants reading that, by their spec constants.
     scaler: u32,
+    // dvvk_set_view (view.rs), from the next frame.
+    view: crate::view::View,
     fsr_easu: Option<Pipeline>,
     fsr_luma: Option<DeviceBuffer>,
+    // the pack variants of frames with FSR 1 or a view (VIEW 1), made on
+    // first use
     pack_scaled: HashMap<Vec<(u32, u32)>, Pipeline>,
 }
 
@@ -1582,6 +1593,7 @@ impl Engine {
             map_frames: 0,
             map_fixups: (0, 0),
             scaler: crate::scaler::DVVK_SCALER_BILINEAR,
+            view: crate::view::View::default(),
             fsr_easu: None,
             fsr_luma: None,
             pack_scaled: HashMap::new(),
@@ -2023,7 +2035,20 @@ impl Engine {
         if p.pack != plan::PACK_RESIZED {
             return crate::scaler::DVVK_SCALER_BILINEAR;
         }
-        crate::scaler::effective(self.scaler, [p.source_w, p.source_h], [p.placement[2], p.placement[3]])
+        let shown = self.view.shown([p.source_w, p.source_h]);
+        crate::scaler::effective(self.scaler, shown, [p.placement[2], p.placement[3]])
+    }
+
+    /// Whether this frame's pack shows a view (VIEW 1): a crop, brightness
+    /// or contrast.
+    fn viewed(&self) -> bool {
+        self.view.crop.is_some() || self.view.adjusts()
+    }
+
+    /// dvvk_set_view: from the next frame.
+    pub fn set_view(&mut self, view: Option<&crate::view::DvvkView>) -> Result<()> {
+        self.view = crate::view::View::new(view).ok_or_else(|| Error::Unsupported("view".into()))?;
+        Ok(())
     }
 
     /// dvvk_set_scaler: from the next frame.
@@ -2273,8 +2298,8 @@ impl Engine {
     /// (from the pipeline cache when dvvk-prepare or an earlier engine made
     /// it; the cache keeps it for the next engine).
     fn ensure_pack_map(&mut self) -> Result<()> {
-        // (a frame whose luma FSR 1 makes has its own: ensure_scaled)
-        if self.map.is_none() || self.frame_scaler() != crate::scaler::DVVK_SCALER_BILINEAR {
+        // (a frame whose luma FSR 1 makes, or with a view, has its own: ensure_scaled)
+        if self.map.is_none() || self.frame_scaler() != crate::scaler::DVVK_SCALER_BILINEAR || self.viewed() {
             return Ok(());
         }
         let variant = select_pack(&self.route(), self.pack_overlay()).1;
@@ -2305,8 +2330,9 @@ impl Engine {
         Ok(())
     }
 
-    /// The pack constants of a frame whose luma FSR 1 makes: its variant's
-    /// (and the output mode's, as ensure_pack_map makes them) and SCALER.
+    /// The pack constants of a frame whose luma FSR 1 makes or with a view:
+    /// its variant's (and the output mode's, as ensure_pack_map makes them),
+    /// SCALER and VIEW.
     fn scaled_spec(&self, scaler: u32) -> Vec<(u32, u32)> {
         let variant = select_pack(&self.route(), self.pack_overlay()).1;
         let mut spec = if self.map.is_some() {
@@ -2316,24 +2342,29 @@ impl Engine {
             pack_spec(&self.d.options, variant)
         };
         spec.push((11, scaler));
+        if self.viewed() {
+            spec.push((12, 1));
+        }
         spec
     }
 
-    /// FSR 1's pass, plane and pack variant for this frame, made on first
-    /// use (dvvk-prepare leaves them out: only a player that selects FSR
-    /// needs them, and the pipeline cache keeps them after their first use).
+    /// FSR 1's pass and plane, and the pack variant for a frame with FSR 1
+    /// or a view, made on first use (dvvk-prepare leaves them out: only a
+    /// player that selects them needs them, and the pipeline cache keeps them
+    /// after their first use).
     fn ensure_scaled(&mut self) -> Result<()> {
         let scaler = self.frame_scaler();
-        if scaler == crate::scaler::DVVK_SCALER_BILINEAR {
+        let fsr = scaler != crate::scaler::DVVK_SCALER_BILINEAR;
+        if !fsr && !self.viewed() {
             return Ok(());
         }
         let start = std::time::Instant::now();
-        if self.fsr_easu.is_none() {
+        if fsr && self.fsr_easu.is_none() {
             let storage = vk::DescriptorType::STORAGE_BUFFER;
             let push = std::mem::size_of::<crate::scaler::EasuPush>() as u32;
             self.fsr_easu = Some(Pipeline::new_deferred(&self.d, "fsr1_easu", &[storage, storage], push, &[])?);
         }
-        if self.fsr_luma.is_none() {
+        if fsr && self.fsr_luma.is_none() {
             // a resized destination lies within the canvas (yblod's geometry)
             self.fsr_luma = Some(DeviceBuffer::new(&self.d, u64::from(self.canvas[0] * self.canvas[1]) * 2)?);
         }
@@ -2345,7 +2376,11 @@ impl Engine {
                 Pipeline::new_deferred(&self.d, "pack", &bindings, std::mem::size_of::<PackPush>() as u32, &spec)?;
             self.pack_scaled.insert(spec, pipe);
             self.d.save_pipeline_cache();
-            eprintln!("dvvk FSR 1 pack (scaler {scaler}): creation_ms={:.1}", start.elapsed().as_secs_f64() * 1000.0);
+            eprintln!(
+                "dvvk pack (scaler {scaler}, view {}): creation_ms={:.1}",
+                self.viewed() as u32,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
         }
         Ok(())
     }
@@ -2623,9 +2658,10 @@ impl Engine {
         // frames, are rendered yblod's way.
         let resized =
             plan_in.dw != 0 && plan_in.dh != 0 && (plan_in.dw != plan_in.width || plan_in.dh != plan_in.height);
-        if resized || f.desktop {
+        if resized || self.view.crop.is_some() || f.desktop {
             plan_in.cb1_contract = 0;
         }
+        self.plan_state.set_crop(self.view.crop);
         if f.auto_overlay {
             plan_in.overlay =
                 (self.sources.subs_parts > 0 || (self.sources.shell().is_some() && !self.shell_empty)) as u32;
@@ -3224,7 +3260,13 @@ impl Engine {
                 return Err(Error::Missing("the FSR 1 pass"));
             };
             if let Some((origin, groups)) = crate::scaler::easu_region(p.active, p.placement) {
-                let push = crate::scaler::easu_push([p.source_w, p.source_h], [dw, dh], origin);
+                let push = match self.view.crop {
+                    None => crate::scaler::easu_push([p.source_w, p.source_h], [dw, dh], origin),
+                    Some(_) => {
+                        let (crop, steps) = self.view.crop_steps([p.source_w, p.source_h]);
+                        crate::scaler::easu_push_crop([p.source_w, p.source_h], crop, steps, [dw, dh], origin)
+                    }
+                };
                 let binds = [Bind::Buffer(self.planes[0].buffer), Bind::Buffer(luma.buffer)];
                 self.dispatch(cmd, easu, &binds, &push, (groups[0], groups[1]));
                 gpu::compute_barrier(d, cmd);
@@ -3351,11 +3393,11 @@ impl Engine {
             unsafe { d.device.cmd_update_buffer(cmd, self.map_cells.buffer, u64::from(map_list) * 4, bytes) };
             gpu::indirect_barrier(d, cmd);
         }
-        let pack = if scaler != crate::scaler::DVVK_SCALER_BILINEAR {
+        let pack = if scaler != crate::scaler::DVVK_SCALER_BILINEAR || self.viewed() {
             match self.pack_scaled.get(&self.scaled_spec(scaler)) {
                 Some(pack) => pack,
                 // ensure_scaled made it
-                None => return Err(Error::Missing("an FSR 1 pack variant")),
+                None => return Err(Error::Missing("an FSR 1 or view pack variant")),
             }
         } else if mapped {
             match self.pack_map.get(&self.frame_map_key()) {
@@ -3411,6 +3453,7 @@ impl Engine {
                 Bind::Sampled(gamut, self.linear),
             ],
         );
+        let crop = self.view.crop_steps([p.source_w, p.source_h]);
         let push = PackPush {
             active: p.active,
             black: p.black,
@@ -3437,6 +3480,10 @@ impl Engine {
                 | (stats as u32) << 6,
             origin: [0, 0],
             chroma_filter: p.chroma_filter,
+            crop: crop.0,
+            crop_steps: crop.1,
+            contrast: self.view.contrast,
+            lift: p.brightness_step.map(|s| s * self.view.brightness),
         };
         // Output rows a workgroup covers: 4, or 16 with the Annex B chroma tile
         // (damage rectangles rounded out to it; a pixel written twice gets the

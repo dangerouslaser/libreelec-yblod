@@ -127,7 +127,17 @@ layout(push_constant) uniform Push {
     // what changed since the output buffer was last written, see the engine)
     uint origin_x, origin_y;
     uint chroma_filter;   // PACK 0: 1 CB1 Master Reference's Annex B 4:2:2 filters
+    // dvvk_set_view (src/view.rs), read with VIEW 1. PACK 2: the source's
+    // part the placement shows, x, y, w, h in crop_steps a pixel (the whole
+    // picture in whole pixels without a crop).
+    int crop_x, crop_y, crop_w, crop_h;
+    uint crop_steps;
+    // the film's codes: black + contrast * (code - black + lift)
+    float contrast, lift_y, lift_cb, lift_cr;
 };
+// VIEW (constant 12): 1 for a frame with a crop, brightness or contrast set;
+// 0 leaves their code out of the variants every other frame uses.
+layout(constant_id = 12) const uint VIEW = 0;
 #include "overlay_colour.glsl"
 
 uint unorm16_code(float v)
@@ -532,19 +542,26 @@ uvec2 reconstruct(uint x, uint y, bool odd, uvec2 chroma_rows[8], bool want_luma
     bool shown = !(x < active_area.x || y < active_area.y || x >= active_area.z || y >= active_area.w);
     // Fused: pixels the letterbox blacks out aren't reconstructed at all.
     if (inside && shown) {
-        if (PACK == 2 && (sw != dw || sh != dh)) {
-            if (sw == dw) {
+        bool cropped = VIEW != 0u && crop_steps != 1u;
+        if (PACK == 2 && (cropped || sw != dw || sh != dh)) {
+            if (!cropped && sw == dw) {
                 if (want_luma && SCALER == 0u)
                     yy = vertical_mapped(false, false, sw, sh, lx, ymap[2 * ly]);
                 c = vertical_mapped(true, odd, sw / 2, sh / 2, lx / 2, ymap[2 * ly + 1]);
             } else {
-                int px = int((2 * lx + 1) * sw) - int(dw);
-                int py = int((2 * ly + 1) * sh) - int(dh);
-                int cx = int((2 * (lx & ~1u) + 1) * sw) - int(dw);
-                int cy = py - (top_left != 0u ? 0 : int(dh));
+                // Positions in 1 / (2 * dw * steps) of a pixel (chroma
+                // 1 / (4 * ...)): x0 + (lx + 1/2) * cw / dw - 1/2.
+                int steps = VIEW != 0u ? int(crop_steps) : 1;
+                int x0 = VIEW != 0u ? crop_x : 0, y0 = VIEW != 0u ? crop_y : 0;
+                int cw = VIEW != 0u ? crop_w : int(sw), ch = VIEW != 0u ? crop_h : int(sh);
+                int qw = int(dw) * steps, qh = int(dh) * steps;
+                int px = 2 * int(dw) * x0 + int(2 * lx + 1) * cw - qw;
+                int py = 2 * int(dh) * y0 + int(2 * ly + 1) * ch - qh;
+                int cx = 2 * int(dw) * x0 + int(2 * (lx & ~1u) + 1) * cw - qw;
+                int cy = py - (top_left != 0u ? 0 : qh);
                 if (want_luma && SCALER == 0u)
-                    yy = source_linear(false, false, sw, sh, px, py, 2 * dw, 2 * dh);
-                c = source_linear(true, odd, sw / 2, sh / 2, cx, cy, 4 * dw, 4 * dh);
+                    yy = source_linear(false, false, sw, sh, px, py, uint(2 * qw), uint(2 * qh));
+                c = source_linear(true, odd, sw / 2, sh / 2, cx, cy, uint(4 * qw), uint(4 * qh));
             }
             if (want_luma && SCALER != 0u)
                 yy = fsr1_luma(lx, ly, dw, dh);
@@ -580,6 +597,12 @@ uvec2 reconstruct(uint x, uint y, bool odd, uvec2 chroma_rows[8], bool want_luma
             }
             if (want_luma)
                 yy = (VEC && pre_ok) ? pre_y[lx & 3u] : src_y(lx, ly, sw, sh);
+        }
+        if (VIEW != 0u && (contrast != 1.0 || lift_y != 0.0 || lift_cb != 0.0 || lift_cr != 0.0)) {
+            float b = float(black.x), lift_c = odd ? lift_cr : lift_cb, bc = float(odd ? black.z : black.y);
+            if (want_luma)
+                yy = uint(clamp(floor(b + contrast * (float(yy) - b + lift_y) + 0.5), 0.0, 4095.0));
+            c = uint(clamp(floor(bc + contrast * (float(c) - bc + lift_c) + 0.5), 0.0, 4095.0));
         }
     }
     if (!shown) {

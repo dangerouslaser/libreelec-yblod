@@ -15,6 +15,7 @@ pub mod overlay;
 pub mod plan;
 pub mod power;
 pub mod scaler;
+pub mod view;
 
 mod fault;
 

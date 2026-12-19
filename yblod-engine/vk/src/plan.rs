@@ -81,7 +81,9 @@ pub struct Plan {
     pub tables_generation: u32,
     /// DVVK_CM4_STATUS_* | L2 blocks removed << 8.
     pub dm_status: u32,
-    pub reserved: [u32; 4],
+    /// The codes that add 1 to each of the source's R'G'B' (dvvk_view's brightness).
+    pub brightness_step: [f32; 3],
+    pub reserved: u32,
     pub gui_coeff: [f32; 32],
     pub mapping: [u16; 1024],
     pub chroma_mapping: [[u16; 1024]; 2],
@@ -136,6 +138,12 @@ impl PlanState {
     pub fn set_canvas(&mut self, canvas: [u32; 2]) {
         unsafe { dvvk_plan_state_canvas(self.0.as_ptr(), canvas[0], canvas[1]) };
     }
+
+    /// dvvk_view's crop (None: the whole picture).
+    pub fn set_crop(&mut self, crop: Option<[f32; 4]>) {
+        let c = crop.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        unsafe { dvvk_plan_state_crop(self.0.as_ptr(), c) };
+    }
 }
 
 impl Drop for PlanState {
@@ -156,6 +164,7 @@ extern "C" {
     fn dvvk_plan_state_new() -> *mut RawPlanState;
     fn dvvk_plan_state_reset(state: *mut RawPlanState);
     fn dvvk_plan_state_canvas(state: *mut RawPlanState, width: u32, height: u32);
+    fn dvvk_plan_state_crop(state: *mut RawPlanState, crop: *const f32);
     fn dvvk_plan_state_free(state: *mut RawPlanState);
     fn dvvk_plan_layout(out: *mut usize);
 }
@@ -395,6 +404,8 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(p as *const Plan, &mut *copy as *mut Plan, 1) };
         copy.tables_generation = 0;
         copy.dm_status = 0;
+        // (after the digests were taken: from the same source matrix, tested below)
+        copy.brightness_step = [0.0; 3];
         let bytes =
             unsafe { std::slice::from_raw_parts(&*copy as *const Plan as *const u8, std::mem::size_of::<Plan>()) };
         bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
@@ -540,6 +551,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn crops_plan_as_resized() {
+        // 28yl: a letterboxed 4K picture, unscaled; then its middle quarter
+        // over the whole canvas
+        let mut plan = Plan::boxed();
+        let md = fixture("28yl-p81.0");
+        let (input, _) = plan_in(false, 2);
+        let mut st = PlanState::new().unwrap();
+        assert_eq!(plan.fill(&input, None, &mut st, &md), 0);
+        assert_ne!(plan.pack, PACK_RESIZED);
+        let (active, step) = (plan.active, plan.brightness_step);
+        // BT.2020 Y'CbCr: brightness moves the luma alone
+        assert!(step[0] > 1000.0 && step[1].abs() < 1e-3 * step[0] && step[2].abs() < 1e-3 * step[0], "{step:?}");
+        st.set_crop(Some([960.0, 540.0, 1920.0, 1080.0]));
+        assert_eq!(plan.fill(&input, None, &mut st, &md), 0);
+        assert_eq!(plan.pack, PACK_RESIZED);
+        assert_eq!(plan.placement, [0, 0, 3840, 2160]);
+        assert_eq!(plan.brightness_step, step);
+        let through = |v: u32, at: f64, lo: f64, hi: f64, up: bool| {
+            let m = (v as f64 - at) * 2.0;
+            (if up { m.ceil() } else { m.floor() }).clamp(lo, hi) as u32
+        };
+        assert_eq!(
+            plan.active,
+            [
+                through(active[0], 960.0, 0.0, 3840.0, false),
+                through(active[1], 540.0, 0.0, 2160.0, false),
+                through(active[2], 960.0, 0.0, 3840.0, true),
+                through(active[3], 540.0, 0.0, 2160.0, true),
+            ]
+        );
+        // kept by a reset, gone with None
+        st.reset();
+        assert_eq!(plan.fill(&input, None, &mut st, &md), 0);
+        assert_eq!(plan.pack, PACK_RESIZED);
+        st.set_crop(None);
+        assert_eq!(plan.fill(&input, None, &mut st, &md), 0);
+        assert_eq!((plan.pack != PACK_RESIZED, plan.active), (true, active));
     }
 
     #[test]
