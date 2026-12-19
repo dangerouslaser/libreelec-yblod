@@ -340,9 +340,11 @@ mod tests {
 
     /// An SDR video: dvvk_sdr_to_dovi's metadata plans for 10-bit P010 (an
     /// identity at 10 bits: the single route) and 8-bit NV12 sited left (the
-    /// piecewise route). Inputs outside the header's are refused.
+    /// piecewise route), and maps with DVVK_SDR_VIDEO as it is: no curve and
+    /// no gamut LUT. Inputs outside the header's are refused.
     #[test]
     fn sdr_to_dovi_plans() {
+        use crate::map::{Map, OutputMode, DVVK_OUTPUT_SDR};
         let make = |video: &SdrVideo, capacity: usize| {
             let mut out = vec![0u64; DOVI_BYTES / 8];
             let mut n = 0usize;
@@ -355,6 +357,7 @@ mod tests {
             assert_eq!(make(&bad, DOVI_BYTES).0, -1);
         }
         assert_eq!(make(&video(1, 0, 8), 64).0, -3);
+        let flags = |m: &Map| u32::from_le_bytes(m.gpu.bytes[336..340].try_into().unwrap());
         for (depth, nv12, route) in [(10, 0, ROUTE_SINGLE), (8, 1, ROUTE_PIECEWISE)] {
             for matrix in 1..=3 {
                 let (r, md) = make(&video(matrix, 0, depth), DOVI_BYTES);
@@ -385,6 +388,11 @@ mod tests {
                 let mut state = PlanState::new().unwrap();
                 assert_eq!(plan.fill(&input, None, &mut state, &md), 0, "{depth}-bit, matrix {matrix}");
                 assert_eq!(plan.route, route);
+                // SDR (4), dither (16), as it is (1024)
+                let mode = OutputMode { mode: DVVK_OUTPUT_SDR, flags: 128, ..Default::default() };
+                assert!(crate::map::mode_supported(&mode));
+                let map = Map::plan(&mode, &crate::map::DisplayPrimaries::default(), &md).expect("the SDR map of an SDR video");
+                assert_eq!(flags(&map), 4 | 16 | 1024);
             }
         }
     }

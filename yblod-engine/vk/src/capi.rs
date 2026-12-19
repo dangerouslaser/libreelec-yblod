@@ -499,9 +499,9 @@ pub unsafe extern "C" fn dvvk_hdr10_to_dovi(
     })
 }
 
-/// dvvk_sdr_to_dovi (optional symbol): an ordinary SDR video's matrix and
-/// range as Dolby Vision metadata with an identity composer
-/// (include/dv_engine_vk.h).
+/// dvvk_sdr_to_dovi (optional symbol, with DVVK_SDR_VIDEO): an ordinary SDR
+/// video's matrix and range as Dolby Vision metadata with an identity
+/// composer (include/dv_engine_vk.h).
 ///
 /// # Safety
 /// The pointers as the header documents them.

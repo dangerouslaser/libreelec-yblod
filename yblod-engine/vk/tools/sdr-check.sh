@@ -24,7 +24,8 @@
 # (default: next to this script, else PATH). WORK: scratch directory (default
 # /tmp/dvvk-sdr; about 100 MB a picture while it is checked). GOLDEN: the hash
 # file. P5_START: seconds into the P5 clip (default 34.6: the Dolby Vision
-# landscape demo's 4000 cd/m2 scene).
+# landscape demo's 4000 cd/m2 scene). SDR_VIDEO8, SDR_VIDEO10: an 8-bit and
+# a 10-bit SDR video (sdr-video-clips.sh makes them), played as such.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 MODE=check
@@ -92,6 +93,8 @@ echo "# clip fel $(basename "$FEL") $(size "$FEL")" >> "$OUT"
 [ -z "$MEL" ] || echo "# clip mel $(basename "$MEL") $(size "$MEL")" >> "$OUT"
 [ -z "$P81" ] || echo "# clip p81 $(basename "$P81") $(size "$P81")" >> "$OUT"
 [ -z "$P5" ] || echo "# clip p5 $(basename "$P5") $(size "$P5")" >> "$OUT"
+[ -z "${SDR_VIDEO8:-}" ] || echo "# clip sdr8 $(basename "$SDR_VIDEO8") $(size "$SDR_VIDEO8")" >> "$OUT"
+[ -z "${SDR_VIDEO10:-}" ] || echo "# clip sdr10 $(basename "$SDR_VIDEO10") $(size "$SDR_VIDEO10")" >> "$OUT"
 bad=0
 worst=0
 
@@ -190,6 +193,15 @@ run fel-cb1-bt2020-static "$FEL" "--cb1" "$REF --bt2020" "$REF --bt2020" "$S"
 [ -z "$P5" ] || run p5-cb1-g28 "$P5" "--cb1 --start ${P5_START:-34.6}" "--white 500 --gamma 2.8 --exact-black 0" \
   "--white 500 --gamma 2.8 --exact-black 0"
 [ -z "$P81" ] || run hlg-bt2020 "$P81" "--cb1 --source hlg" "$REF --bt2020" "--hlg $REF --bt2020"
+# SDR videos (dvvk_sdr_to_dovi's metadata, dvvk-bench --source sdr), a
+# 1920x1080 picture fitted into the canvas: rounded 8-bit, dithered 10-bit,
+# limited range with the GUI
+V="--sdr-video"
+if [ -n "${SDR_VIDEO8:-}" ]; then
+  run sdr8            "$SDR_VIDEO8" "--source sdr" "--no-dither" "$V --no-dither"
+  run sdr8-lim-static "$SDR_VIDEO8" "--source sdr" "--no-dither --limited" "$V --no-dither --limited" "$S"
+fi
+[ -z "${SDR_VIDEO10:-}" ] || run sdr10 "$SDR_VIDEO10" "--source sdr" "" "$V"
 
 # Other canvases: the film fitted (a 3840 wide one resized into the smaller
 # two, unscaled and pillarboxed in 4096x2160)
@@ -204,6 +216,8 @@ run fel-1080-static   "$FEL" "$B" "" "" "$S"
 [ -z "$P5" ] || run p5-1080 "$P5" "--cb1 --start ${P5_START:-34.6}" "" ""
 [ -z "$P81" ] || run hdr10-1080 "$P81" "$B --source hdr10" "" ""
 [ -z "$P81" ] || run hlg-1080 "$P81" "$B --source hlg" "--limited" "--hlg --limited" "$S"
+[ -z "${SDR_VIDEO8:-}" ] || run sdr8-1080 "$SDR_VIDEO8" "--source sdr" "--no-dither" "$V --no-dither"
+[ -z "${SDR_VIDEO10:-}" ] || run sdr10-1080-static "$SDR_VIDEO10" "--source sdr" "" "$V" "$S"
 canvas 1280 720
 run fel-720           "$FEL" "$B" "" ""
 [ -z "$P81" ] || run p81-720-static "$P81" "$B" "" "" "$S"

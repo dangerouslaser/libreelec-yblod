@@ -105,6 +105,9 @@
  *                        output (the previous picture's HDR10+ for the
  *                        scene test; one that can't be converted keeps the
  *                        last converted picture's); a line per change of L1
+ *                        sdr: an ordinary SDR video (dvvk_sdr_to_dovi's
+ *                        metadata from the stream's matrix, range and
+ *                        depth; DVVK_SDR_VIDEO). For --output sdr
  *     --t35-country      hdr10plus: set AVDynamicHDRPlus.itu_t_t35_country_code
  *                        to 0xB5 before the conversion, as CB1's patched FFmpeg
  *                        does (stock FFmpeg 9.0.2 leaves it 0, and
@@ -439,11 +442,15 @@ int main(int argc, char **argv)
             sdr_flags |= DVVK_SDR_NO_DITHER;
         else if (!strcmp(argv[i], "--source") && i + 1 < argc) {
             const char *k = argv[++i];
-            source = !strcmp(k, "hdr10") ? 1 : !strcmp(k, "hlg") ? 2 : !strcmp(k, "hdr10plus") ? 3 : 0;
+            source = !strcmp(k, "hdr10") ? 1 : !strcmp(k, "hlg") ? 2 : !strcmp(k, "hdr10plus") ? 3
+                     : !strcmp(k, "sdr")                                  ? 4
+                                                                          : 0;
             if (!source)
-                return fprintf(stderr, "--source: hdr10, hdr10plus or hlg\n"), 2;
+                return fprintf(stderr, "--source: hdr10, hdr10plus, hlg or sdr\n"), 2;
             if (source == 2)
                 sdr_flags |= DVVK_SDR_HLG;
+            if (source == 4)
+                sdr_flags |= DVVK_SDR_VIDEO;
         } else if (!strcmp(argv[i], "--t35-country"))
             t35_country = 1;
         else if (!strcmp(argv[i], "--hdr10plus-v0"))
@@ -583,6 +590,21 @@ int main(int argc, char **argv)
         if (!p.dovi && !source) {
             dv_pair_free(&p);
             continue;
+        }
+        if (source == 4 && !plain_size) {
+            /* the stream's matrix, range and depth, as Kodi's decoder reads them */
+            const int nv12 = ((AVHWFramesContext *)p.bl->hw_frames_ctx->data)->sw_format == AV_PIX_FMT_NV12;
+            dvvk_sdr_video v = {
+                .matrix = p.bl->colorspace == AVCOL_SPC_BT2020_NCL ? DVVK_MATRIX_BT2020
+                          : p.bl->colorspace == AVCOL_SPC_SMPTE170M || p.bl->colorspace == AVCOL_SPC_BT470BG
+                              ? DVVK_MATRIX_BT601
+                              : DVVK_MATRIX_BT709,
+                .full_range = p.bl->color_range == AVCOL_RANGE_JPEG,
+                .depth = nv12 ? 8 : 10,
+            };
+            if (dvvk_sdr_to_dovi(&v, plain, sizeof(plain), &plain_size) || !plain_size)
+                return fprintf(stderr, "dvvk_sdr_to_dovi failed\n"), 1;
+            printf("dvvk-bench: --source sdr: matrix %u, full range %u, %u-bit\n", v.matrix, v.full_range, v.depth);
         }
         if (source && !plain_size) {
             /* the stream's static metadata, as Kodi's adapter reads it */

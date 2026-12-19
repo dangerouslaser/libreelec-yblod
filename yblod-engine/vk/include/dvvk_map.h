@@ -22,7 +22,8 @@
  * the source's nonlinear R'G'B'), DVVK_MAP_SDR_NY x DVVK_MAP_SDR_NC^2 points:
  * luma from 0 to the scene's peak (dvvk_map_gpu.lut_box), chroma
  * DVVK_MAP_SDR_CHROMA codes either side of neutral (an HLG source:
- * DVVK_MAP_SDR_CHROMA_HLG). A display's R'G'B' near
+ * DVVK_MAP_SDR_CHROMA_HLG; an SDR video: all of them, which its colours
+ * fill). A display's R'G'B' near
  * zero is a small difference of the source's channels, and their noise in a
  * dark picture moves it by many 8-bit codes: over R'G'B' the LUT missed it by
  * more than the bake allows in a third of a dark frame's pixels (every pixel
@@ -34,6 +35,7 @@
 #define DVVK_MAP_SDR_NC 65
 #define DVVK_MAP_SDR_CHROMA 512.0f
 #define DVVK_MAP_SDR_CHROMA_HLG 1024.0f
+#define DVVK_MAP_SDR_CHROMA_VIDEO 2048.0f
 /* SDR output's tables (dvvk_map_tables; the GPU reads the same words): the
  * dither pattern, DVVK_MAP_DITHER^2 ranks 0 .. DVVK_MAP_DITHER^2 - 1, rows
  * first; then the gamut mapping LUT as libplacebo's shader holds it (an
@@ -61,6 +63,7 @@ enum {
     DVVK_MAP_EXPERT = 256u,    /* CB1's Expert recipe for a stated display (dvvk_map_gpu's ex_*):
                                 * DVVK_OUTPUT_HDR10 with DVVK_HDR10_TARGET, or with ... */
     DVVK_MAP_LLDV = 512u,      /* ... DVVK_OUTPUT_LLDV: the LLDV pack (and the overlay after the map) */
+    DVVK_MAP_SDR_VIDEO = 1024u, /* SDR: the source's R'G'B' are the display's (DVVK_SDR_VIDEO) */
 };
 
 /* Expert (DVVK_MAP_EXPERT): CroqueMr's CB1/src/cb1_hdr10_expert.c prepare()

@@ -669,6 +669,8 @@ const SDR_LAYER: u32 = 2;
 /// Added to either: the source is HLG (the shaders' MAP_SDR 2). Made on
 /// first use, never by the prepare run: an HLG video is rare.
 const SDR_HLG: u32 = 4;
+/// ... or an SDR video (MAP_SDR 3), the same way.
+const SDR_VIDEO: u32 = 32;
 /// The display-targeted outputs' packs (the shaders' MAP_EXPERT 1 and 2,
 /// without MAP_SDR); LLDV with SDR_LAYER for its layer after the map. Made
 /// on first use.
@@ -692,7 +694,7 @@ fn pack_map_spec(o: &crate::options::EngineOptions, variant: PackVariant, stats:
     if sdr & (EXPERT_HDR10 | EXPERT_LLDV) != 0 {
         spec.push((20, if sdr & EXPERT_LLDV != 0 { 2 } else { 1 }));
     } else if sdr != 0 {
-        spec.push((10, if sdr & SDR_HLG != 0 { 2 } else { 1 }));
+        spec.push((10, if sdr & SDR_HLG != 0 { 2 } else if sdr & SDR_VIDEO != 0 { 3 } else { 1 }));
     }
     spec
 }
@@ -1036,6 +1038,7 @@ pub struct Engine {
     // gamut they are for.
     map_sdr: Option<[Pipeline; 4]>,
     map_sdr_hlg: Option<[Pipeline; 4]>, // the same for an HLG source (MAP_SDR 2)
+    map_sdr_video: Option<[Pipeline; 4]>, // and for an SDR video (MAP_SDR 3)
     // The display-targeted outputs (made on their first frame): map_bake's
     // passes and map_fixup with MAP_EXPERT 1 (HDR10 target) and 2 (LLDV), on
     // HDR10's cube; LLDV's display primaries (dvvk_set_display_primaries)
@@ -1566,6 +1569,7 @@ impl Engine {
             pack_map,
             map_sdr,
             map_sdr_hlg: None,
+            map_sdr_video: None,
             map_expert: [None, None],
             map_display: crate::map::DisplayPrimaries::default(),
             map_sdr_lut: None,
@@ -2105,8 +2109,23 @@ impl Engine {
             Some(m) if m.expert() => EXPERT_HDR10,
             _ => 0,
         };
-        let hlg = if self.map.as_ref().is_some_and(|m| m.hlg()) { SDR_HLG } else { 0 };
-        Self::pack_map_key(variant, self.stats(), sdr | hlg | expert)
+        let source = match self.map.as_ref() {
+            Some(m) if m.hlg() => SDR_HLG,
+            Some(m) if m.sdr_video() => SDR_VIDEO,
+            _ => 0,
+        };
+        Self::pack_map_key(variant, self.stats(), sdr | source | expert)
+    }
+
+    /// The shaders' MAP_SDR of an SDR output's map.
+    fn sdr_kind(map: &crate::map::Map) -> u32 {
+        if map.sdr_video() {
+            3
+        } else if map.hlg() {
+            2
+        } else {
+            1
+        }
     }
 
     /// SDR output's pipelines and tables, before a frame of it is recorded:
@@ -2114,9 +2133,15 @@ impl Engine {
     /// they are made from changes (a title, a setting; the GPU is idle
     /// meanwhile: frames in flight read them).
     fn ensure_sdr(&mut self, map: &crate::map::Map) -> Result<()> {
-        // the shaders' MAP_SDR: 1, or 2 for an HLG source
-        let kind = if map.hlg() { 2 } else { 1 };
-        if (if map.hlg() { &self.map_sdr_hlg } else { &self.map_sdr }).is_none() {
+        // the shaders' MAP_SDR: 1, 2 for an HLG source, 3 for an SDR video
+        let kind = Self::sdr_kind(map);
+        if match kind {
+            2 => &self.map_sdr_hlg,
+            3 => &self.map_sdr_video,
+            _ => &self.map_sdr,
+        }
+        .is_none()
+        {
             let storage = self.map_fixup.bindings.clone();
             let start = std::time::Instant::now();
             let mut made = Vec::new();
@@ -2136,10 +2161,10 @@ impl Engine {
             eprintln!("dvvk SDR bake and fix-up: creation_ms={:.1}", start.elapsed().as_secs_f64() * 1000.0);
             let mut p = made.into_iter();
             let set = Some([p.next().unwrap(), p.next().unwrap(), p.next().unwrap(), p.next().unwrap()]);
-            if map.hlg() {
-                self.map_sdr_hlg = set;
-            } else {
-                self.map_sdr = set;
+            match kind {
+                2 => self.map_sdr_hlg = set,
+                3 => self.map_sdr_video = set,
+                _ => self.map_sdr = set,
             }
             self.d.save_pipeline_cache();
         }
@@ -3249,13 +3274,18 @@ impl Engine {
             }
             _ => self.map_lut.view,
         };
-        let hlg = self.map.as_ref().is_some_and(|m| m.hlg());
+        let kind = self.map.as_deref().map_or(1, Self::sdr_kind);
         // the display-targeted outputs' (MAP_EXPERT 1, 2), else SDR's or HDR10's
         let expert = match self.map.as_ref() {
             Some(m) if m.expert() => Some(usize::from(m.lldv())),
             _ => None,
         };
-        let (map_bake, map_fixup) = match (if hlg { &self.map_sdr_hlg } else { &self.map_sdr }, sdr, expert) {
+        let sdr_set = match kind {
+            2 => &self.map_sdr_hlg,
+            3 => &self.map_sdr_video,
+            _ => &self.map_sdr,
+        };
+        let (map_bake, map_fixup) = match (sdr_set, sdr, expert) {
             (_, _, Some(k)) => match &self.map_expert[k] {
                 Some(p) => (&p[..3], &p[3]),
                 // submit made them (ensure_expert) before such a frame got here
@@ -4128,7 +4158,9 @@ impl Drop for Engine {
         for p in self.pack_map.values().chain(self.map_bake.iter()).chain(std::iter::once(&self.map_fixup)) {
             p.destroy(d);
         }
-        for p in self.map_sdr.iter().chain(self.map_sdr_hlg.iter()).chain(self.map_expert.iter().flatten()).flatten() {
+        for p in self.map_sdr.iter().chain(self.map_sdr_hlg.iter()).chain(self.map_sdr_video.iter())
+            .chain(self.map_expert.iter().flatten()).flatten()
+        {
             p.destroy(d);
         }
         if let Some(t) = &self.map_tables {

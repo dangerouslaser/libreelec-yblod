@@ -20,8 +20,12 @@ pub const HDR10_SOURCE: u32 = 2;
 pub const HDR10_FLAGS: u32 = 1 | HDR10_SOURCE;
 /// dvvk_output_mode.flags an SDR output takes (DVVK_SDR_*: gamma 2.2,
 /// limited range, no dither, an HLG source; CB1's targets: a pure power,
-/// the black as given, BT.2020).
-pub const SDR_FLAGS: u32 = 127;
+/// the black as given, BT.2020; an SDR video).
+pub const SDR_FLAGS: u32 = 255;
+/// DVVK_SDR_VIDEO, and the SDR flags it is not with (GAMMA22, HLG, POWER,
+/// BLACK, BT2020).
+const SDR_VIDEO: u32 = 128;
+const SDR_NOT_VIDEO: u32 = 1 | 8 | 16 | 32 | 64;
 /// DVVK_SDR_GAMMA22, DVVK_SDR_POWER, DVVK_SDR_BLACK.
 const SDR_GAMMA22: u32 = 1;
 const SDR_POWER: u32 = 16;
@@ -55,6 +59,7 @@ pub const GAMUT_SIZE: [u32; 3] = [48, 32, 256];
 const MAP_SDR: u32 = 4;
 const MAP_GAMUT: u32 = 8;
 const MAP_HLG: u32 = 32;
+const MAP_SDR_VIDEO: u32 = 1024;
 const MAP_EXPERT: u32 = 256;
 const MAP_LLDV: u32 = 512;
 
@@ -201,6 +206,7 @@ pub fn mode_supported_with(mode: &OutputMode, display: &DisplayPrimaries) -> boo
             let gamma = mode.reserved[0];
             let power = mode.flags & SDR_POWER != 0;
             mode.flags & !SDR_FLAGS == 0
+                && (mode.flags & SDR_VIDEO == 0 || mode.flags & SDR_NOT_VIDEO == 0)
                 && mode.peak_nits >= 0.0
                 && mode.min_nits >= 0.0
                 && (20.0..=1000.0).contains(&white)
@@ -226,6 +232,11 @@ impl Map {
     /// SDR output of an HLG source (DVVK_SDR_HLG): its own pipelines.
     pub fn hlg(&self) -> bool {
         self.flags() & MAP_HLG != 0
+    }
+
+    /// SDR output of an SDR video (DVVK_SDR_VIDEO): its own pipelines.
+    pub fn sdr_video(&self) -> bool {
+        self.flags() & MAP_SDR_VIDEO != 0
     }
 
     /// A display-targeted output (CB1's Expert recipe): its own pipelines.
@@ -370,8 +381,16 @@ mod tests {
             // BT.2020, with the rest
             (sdr(bt2020, 0.0, 0.0, 0), true),
             (sdr(power | black | bt2020 | 2 | 8, 100.0, 0.0, 2400), true),
+            // an SDR video: limited range and rounding, not another display
+            (sdr(128, 100.0, 0.0, 0), true),
+            (sdr(128 | 2 | 4, 0.0, 0.0, 0), true),
+            (sdr(128 | 1, 100.0, 0.0, 0), false),
+            (sdr(128 | 8, 100.0, 0.0, 0), false),
+            (sdr(128 | power, 100.0, 0.0, 2400), false),
+            (sdr(128 | black, 100.0, 0.0, 0), false),
+            (sdr(128 | bt2020, 100.0, 0.0, 0), false),
             // what no library knows yet
-            (sdr(128, 100.0, 0.0, 0), false),
+            (sdr(256, 100.0, 0.0, 0), false),
             (OutputMode { reserved: [0, 1, 0, 0], ..sdr(0, 100.0, 0.0, 0) }, false),
             (OutputMode { reserved: [2400, 0, 0, 1], ..sdr(power, 100.0, 0.0, 2400) }, false),
         ];

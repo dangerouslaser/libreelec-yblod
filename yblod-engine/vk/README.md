@@ -388,10 +388,19 @@ Accuracy and cost:
   plain HDR10 video with `dvvk_hdr10_to_dovi`'s metadata so reaches an
   HDR10 display through the engine as it was mastered; the display maps
   it. `dvvk-bench --output hdr10 --hdr10-source`.
+- *SDR videos as they are* (`DVVK_OUTPUT_SDR | DVVK_SDR_VIDEO`, a new
+  flag value in `dvvk_sdr_flags`, and the optional `dvvk_sdr_to_dovi`): an
+  ordinary 8- or 10-bit SDR video's metadata (an identity composer and its
+  BT.709, BT.601 or BT.2020 matrix and range), shown by the SDR output with
+  no curve and no gamut mapping: its R'G'B' are the BT.709 display's,
+  rounded or dithered to 8 bits. A player so sends SDR titles through the
+  engine too. `dvvk-bench --source sdr`, `dvvk-map-test --sdr-video`,
+  `sdr-check.sh`'s `SDR_VIDEO8` and `SDR_VIDEO10` (`sdr-video-clips.sh`
+  makes them); docs/intel-dv/OUTPUT-MODES.md.
 
 Test tools (`tools/`, not in the image): `dvvk-bench` (the engine alone,
 headless; `--flip` for Kodi's GUI framebuffer, `--el-scaler`, `--output hdr10|hdr10plus|sdr`, `--hdr10-source`,
-`--canvas W,H`, `--source hdr10|hlg`; SDR's `--white`, `--black`, `--gamma22`,
+`--canvas W,H`, `--source hdr10|hlg|sdr`; SDR's `--white`, `--black`, `--gamma22`,
 `--gamma G`, `--exact-black NITS`, `--bt2020`, `--limited`; `--scaler`) with `golden.sh` and
 `golden.sha256` (the byte-for-byte oracle; runs in the image's root, busybox
 included), `scaler-check.sh` with `dvvk-scaler-compare` and `scaler.sha256`,

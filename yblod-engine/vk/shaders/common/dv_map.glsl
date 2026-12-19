@@ -17,6 +17,8 @@
 // MAP_SDR 2: SDR output of an HLG source (DVVK_MAP_HLG). A constant and not
 // the parameters' flag, so that the pipelines of PQ sources are compiled
 // from the code they had before there was HLG: their bytes stay.
+// MAP_SDR 3: SDR output of an SDR video (DVVK_MAP_SDR_VIDEO): its R'G'B'
+// (map_nonlinear's, 0 .. 1) are the display's.
 //
 // MAP_EXPERT (a specialization constant, id MAP_EXPERT_ID; with MAP_SDR 0):
 // CroqueMr's CB1 Expert recipe for a stated display (DVVK_MAP_EXPERT,
@@ -423,6 +425,10 @@ uint map_rgb(vec3 nl, out vec3 rgb)
     }
 #endif
 #ifdef MAP_SDR_ID
+    if (MAP_SDR == 3u) {
+        rgb = nl;
+        return regime;
+    }
     if (MAP_SDR == 2u) {
         rgb = map_sdr(max(map_m3(mp.src_lms2rgb, map_hlg(nl)), 0.0));
         return regime;

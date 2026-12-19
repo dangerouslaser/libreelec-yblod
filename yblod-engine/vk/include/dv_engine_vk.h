@@ -175,7 +175,9 @@ void dvvk_reset(dvvk_engine *);
  *                      another overlay is refused, -2). Sources without
  *                      Dolby Vision play through the same conversion with
  *                      metadata made for them: HDR10+ (dvvk_hdr10plus_to_dovi),
- *                      HDR10 and HLG (dvvk_hdr10_to_dovi, DVVK_SDR_HLG).
+ *                      HDR10 and HLG (dvvk_hdr10_to_dovi, DVVK_SDR_HLG); SDR
+ *                      videos are shown as they are (dvvk_sdr_to_dovi,
+ *                      DVVK_SDR_VIDEO).
  *                      peak_nits: the display's white in cd/m2 (0: 203;
  *                      40 to 1000, 20 to 1000 in a library with
  *                      dvvk_sdr_flags),
@@ -216,6 +218,15 @@ enum { DVVK_SDR_GAMMA22 = 1u, DVVK_SDR_LIMITED = 2u, DVVK_SDR_NO_DITHER = 4u, DV
  * each with BT2020 for CB1's BT.2020 gamut, LIMITED for limited range. */
 enum { DVVK_SDR_POWER = 16u, DVVK_SDR_BLACK = 32u, DVVK_SDR_BT2020 = 64u };
 #define DVVK_SDR_GAMMA_WORD 0
+/* VIDEO (after YBLOD 0.6.0; dvvk_sdr_flags says whether the library has it):
+ * the pictures are an ordinary SDR video's, with dvvk_sdr_to_dovi's
+ * metadata. Their Y'CbCr through the video's matrix and range are the
+ * display's R'G'B', shown as they are (no curve, no gamut mapping), rounded
+ * or dithered to 8 bits; the display's primaries are BT.709, so a video made
+ * for others is the caller's to refuse. With LIMITED and NO_DITHER; not with
+ * GAMMA22, HLG, POWER, BLACK or BT2020. peak_nits and min_nits are the
+ * display's, as dvvk_output_signal says them. */
+enum { DVVK_SDR_VIDEO = 128u };
 /* The DVVK_SDR_* flags this library takes (an optional symbol; no engine
  * needed): a library without it takes GAMMA22, LIMITED, NO_DITHER and HLG. */
 uint32_t dvvk_sdr_flags(void);
@@ -504,13 +515,13 @@ int dvvk_hdr10plus_to_dovi(const void *hdr10plus, size_t size, const dvvk_hdr10_
  * container's (L9). Every picture of the video takes the same bytes.
  * Returns as dvvk_hdr10plus_to_dovi (0, -1, -3). */
 int dvvk_hdr10_to_dovi(const dvvk_hdr10_static *hdr10, void *out, size_t capacity, size_t *out_size);
-/* An ordinary SDR video (8-bit NV12 or 10-bit P010 4:2:0 Y'CbCr) as Dolby
- * Vision metadata (an optional symbol; no engine needed): an identity
- * composer at the samples' depth and the video's Y'CbCr to R'G'B' matrix
- * and range. Every picture of the video takes the same bytes. Returns 0
- * and *out_size; -1 invalid input (NULL, a depth or matrix not below, a
- * reserved word not 0); -3 capacity too small (DVVK_HDR10PLUS_DOVI_BYTES
- * always suffices). */
+/* An ordinary SDR video (8-bit NV12 or 10-bit P010 4:2:0 Y'CbCr) as metadata
+ * the engine plays, for the SDR output with DVVK_SDR_VIDEO (an optional
+ * symbol; no engine needed): an identity composer at the samples' depth and
+ * the video's Y'CbCr to R'G'B' matrix and range. Every picture of the video
+ * takes the same bytes. Returns 0 and *out_size; -1 invalid input (NULL, a
+ * depth or matrix not below, a reserved word not 0); -3 capacity too small
+ * (DVVK_HDR10PLUS_DOVI_BYTES always suffices). */
 enum { DVVK_MATRIX_BT709 = 1, DVVK_MATRIX_BT601 = 2, DVVK_MATRIX_BT2020 = 3 };
 typedef struct {
     uint32_t matrix;          /* DVVK_MATRIX_*: BT.601 is SMPTE 170M's and BT.470 BG's; BT.2020 non-constant luminance */
