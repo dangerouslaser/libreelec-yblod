@@ -1,0 +1,846 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sat, 19 Dec 2026 08:47:47 -0500
+Subject: [PATCH] Dolby Vision: SDR and HDR10 videos through the Vulkan engine
+
+A new setting, Settings > Player > Dolby Vision > SDR and HDR10 videos
+through the engine (dvbridge.enginevideo, off by default, latched per
+video), lets the engine also show the videos Kodi's own renderer shows
+today: an SDR video through the engine's SDR output as it is
+(dvvk_sdr_to_dovi's metadata, DVVK_SDR_VIDEO), and an HDR10 or HDR10+
+video, where the TV takes HDR10 through the tunnel, as HDR10 with its
+own static metadata (DVVK_HDR10_SOURCE). KODI_ENGINE_VIDEO=1 turns it
+on as well, for testing.
+
+What the engine does not take stays Kodi's, with a log line saying why:
+HLG videos, rotated streams, primaries other than BT.709, a matrix it
+lacks, chroma siting it does not read, interlaced pictures, and the
+video settings it does not apply (zoom and view modes, brightness,
+contrast, a scaler other than bilinear, rotation). Met after the engine
+has shown the title (a video setting changed during playback), these
+restart the title where it is through Kodi's renderer, as a refused
+title does.
+
+With the setting off, routing is as before. Needs the engine's
+dvvk_sdr_to_dovi, DVVK_SDR_VIDEO and dvvk_hdr10_flags (yblod-engine-vk
+after PR #44); without them every video plays as before. Strings 45189
+and 45190.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../resources/strings.po                      |  10 ++
+ system/settings/settings.xml                  |   5 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   | 139 +++++++++++++++++-
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |   7 +
+ .../DVDCodecs/Video/DVHDR10PlusToDovi.h       |  19 ++-
+ .../DVDCodecs/Video/DVOutputSettings.h        |   8 +
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |  24 ++-
+ .../VideoRenderers/DVBridgeGLES.cpp           |   4 +-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   2 +
+ .../VideoRenderers/DVPrivateVulkan.cpp        |  59 +++++++-
+ .../VideoRenderers/DVPrivateVulkan.h          |  11 ++
+ .../HwDecRender/RendererVAAPIGLES.cpp         |  14 ++
+ .../HwDecRender/RendererVAAPIGLES.h           |   4 +
+ .../VideoPlayer/VideoRenderers/source_input.h |   7 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  72 ++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   5 +-
+ 16 files changed, 359 insertions(+), 31 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index b2cd5e3e52..587d9602cf 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -26710,3 +26710,13 @@ msgstr ""
+ msgctxt "#45188"
+ msgid "BT.709"
+ msgstr ""
++
++#: system/settings/settings.xml
++msgctxt "#45189"
++msgid "SDR and HDR10 videos through the engine (new)"
++msgstr ""
++
++#: system/settings/settings.xml
++msgctxt "#45190"
++msgid "New and off by default. On: SDR videos, and HDR10 and HDR10+ videos on a TV that takes HDR10, are shown by the Vulkan engine that shows Dolby Vision instead of Kodi's own renderer. A video with a zoom, view mode, brightness, contrast, scaling method other than bilinear or rotation set, an HLG video, and one the engine cannot take play through Kodi's renderer as before. Applies to the next video."
++msgstr ""
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 8f14af6337..bf79b579fb 100755
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -539,6 +539,11 @@
+           </dependencies>
+           <control type="spinner" format="string" />
+         </setting>
++        <setting id="dvbridge.enginevideo" type="boolean" label="45189" help="45190">
++          <level>1</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
+         <setting id="dvbridge.hdr10plussources" type="integer" label="45121" help="45122">
+           <level>0</level>
+           <default>0</default>
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 01a4fada04..2b394717c9 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -413,6 +413,26 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   m_dvPlainHLG = plain && DVBRIDGE::PlainSourceOutput(true);
+   m_dvPlainStatic.Reset();
+   m_dvPlainKey.clear();
++  // The engine's own outputs for the videos the above leave to Kodi.
++  m_dvEngineSDR = m_dvEngineHDR10 = m_dvEngineAttached = false;
++  if (DVBRIDGE::EngineVideo() && hints.dovi.dv_profile == 0 && !asDolbyVision && !m_dvStaticDV &&
++      !m_dvPlainPQ && !m_dvPlainHLG)
++  {
++    const bool sdr = hints.hdrType == StreamHdrType::HDR_TYPE_NONE;
++    const bool hdr10 = hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
++                       hints.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS;
++    // The bridge shows no rotated picture (CRendererVAAPIGLES::RenderDVBridge).
++    const bool rotated = hints.orientation != 0;
++    m_dvEngineSDR = sdr && !rotated && DVBRIDGE::EngineSDROutput();
++    m_dvEngineHDR10 = hdr10 && !rotated && DVBRIDGE::EngineHDR10Output();
++    if (!m_dvEngineSDR && !m_dvEngineHDR10)
++      CLog::Log(LOGINFO, "Engine video: this {} video plays through Kodi's renderer: {}",
++                sdr ? "SDR" : hdr10 ? "HDR10" : "HLG",
++                !sdr && !hdr10 ? "the engine does not take HLG videos as they are"
++                : rotated      ? "its stream is rotated"
++                : sdr          ? "the engine's SDR output is not available for this title"
++                               : "the engine's HDR10 to this TV is not available for this title");
++  }
+   m_dvHDR10Plus = (asDolbyVision || m_dvPlainPQ) && hints.dovi.dv_profile == 0 &&
+                           DVHDR10PlusToDovi::Available()
+                       ? HDR10PlusToDV::Untried
+@@ -1345,7 +1365,7 @@ void CDVDVideoCodecFFmpeg::AttachPlainMetadata(VideoPicture* picture)
+   const bool hlg = picture->hdrType == StreamHdrType::HDR_TYPE_HLG;
+   const auto convert = DVHDR10PlusToDovi::StaticFunction();
+   // The metadata says BT.2020 limited-range 10-bit Y'CbCr: what HDR10 and HLG videos are.
+-  if (!(hlg ? m_dvPlainHLG : (m_dvPlainPQ || m_dvStaticDV)) || !convert ||
++  if (!(hlg ? m_dvPlainHLG : (m_dvPlainPQ || m_dvStaticDV || m_dvEngineHDR10)) || !convert ||
+       picture->color_primaries != AVCOL_PRI_BT2020 || picture->color_range ||
+       picture->colorBits != 10)
+     return;
+@@ -1362,8 +1382,9 @@ void CDVDVideoCodecFFmpeg::AttachPlainMetadata(VideoPicture* picture)
+         !m_dvPlainStatic.Assign(reinterpret_cast<const uint8_t*>(buffer.data()), size))
+     {
+       CLog::Log(LOGWARNING, "{}: no metadata for this {} video ({}); {}",
+-                m_dvStaticDV ? "HDR10 to Dolby Vision" : "SDR output", hlg ? "HLG" : "HDR10",
+-                result, m_dvStaticDV ? "it plays as HDR10" : "Kodi's tone mapping shows it");
++                m_dvStaticDV ? "HDR10 to Dolby Vision" : m_dvEngineHDR10 ? "Engine video" : "SDR output",
++                hlg ? "HLG" : "HDR10", result,
++                m_dvStaticDV || m_dvEngineHDR10 ? "it plays as HDR10" : "Kodi's tone mapping shows it");
+       m_dvPlainPQ = m_dvPlainHLG = m_dvStaticDV = false;
+       m_dvPlainStatic.Reset();
+       return;
+@@ -1374,15 +1395,114 @@ void CDVDVideoCodecFFmpeg::AttachPlainMetadata(VideoPicture* picture)
+     else
+       CLog::Log(LOGINFO, "{}: an HDR10 video (the engine's conversion, static): mastering "
+                 "{:.4f}..{:.0f} cd/m2, MaxCLL {}, MaxFALL {}, primaries {}",
+-                m_dvStaticDV ? "HDR10 to Dolby Vision Profile 8.1" : "SDR output",
++                m_dvStaticDV      ? "HDR10 to Dolby Vision Profile 8.1"
++                : m_dvEngineHDR10 ? "Engine video, HDR10 as it is"
++                                  : "SDR output",
+                 hdr10.min_luminance, hdr10.max_luminance, hdr10.max_cll, hdr10.max_fall,
+                 hdr10.primaries == DVVK_PRIMARIES_P3D65 ? "P3-D65"
+                 : hdr10.primaries == DVVK_PRIMARIES_BT709 ? "BT.709" : "BT.2020");
+   }
+   picture->doviMetadata = m_dvPlainStatic;
+-  picture->doviPlain = m_dvStaticDV ? DVBRIDGE::PLAIN_NONE
+-                       : hlg        ? DVBRIDGE::PLAIN_HLG
+-                                    : DVBRIDGE::PLAIN_PQ;
++  picture->doviPlain = m_dvStaticDV      ? DVBRIDGE::PLAIN_NONE
++                       : hlg             ? DVBRIDGE::PLAIN_HLG
++                       : m_dvEngineHDR10 ? DVBRIDGE::PLAIN_HDR10
++                                         : DVBRIDGE::PLAIN_PQ;
++}
++
++namespace
++{
++// An SDR picture as the engine takes it (dvvk_sdr_to_dovi), or why it does not: the primaries
++// Kodi's renderer would give it are BT.709, a matrix the engine has, 8 or 10 bits, and chroma
++// sited as the engine reads it (CDVBridgeGLES::SourceEligible).
++const char* SDRVideo(const VideoPicture& picture, dvvk_sdr_video& video)
++{
++  AVColorPrimaries primaries = picture.color_primaries;
++  // (GetPictureCommon's own choice for unspecified primaries, made after this)
++  if (primaries == AVCOL_PRI_UNSPECIFIED)
++    primaries = picture.iDisplayWidth > 1024 || picture.iDisplayHeight >= 600 ? AVCOL_PRI_BT709
++                                                                              : AVCOL_PRI_BT470BG;
++  if (primaries != AVCOL_PRI_BT709)
++    return "its primaries are not BT.709";
++  switch (picture.color_space)
++  {
++    case AVCOL_SPC_BT709:
++    case AVCOL_SPC_UNSPECIFIED:
++      video.matrix = DVVK_MATRIX_BT709;
++      break;
++    case AVCOL_SPC_BT470BG:
++    case AVCOL_SPC_SMPTE170M:
++      video.matrix = DVVK_MATRIX_BT601;
++      break;
++    case AVCOL_SPC_BT2020_NCL:
++      video.matrix = DVVK_MATRIX_BT2020;
++      break;
++    default:
++      return "its Y'CbCr matrix is not BT.709, BT.601 or BT.2020";
++  }
++  if (picture.colorBits != 8 && picture.colorBits != 10)
++    return "its samples are not 8 or 10 bits";
++  video.depth = picture.colorBits;
++  video.full_range = picture.color_range;
++  if (picture.chroma_position != AVCHROMA_LOC_LEFT &&
++      !(picture.chroma_position == AVCHROMA_LOC_TOPLEFT && video.depth == 10))
++    return "its chroma siting is not one the engine reads";
++  return nullptr;
++}
++} // namespace
++
++void CDVDVideoCodecFFmpeg::AttachEngineVideo(VideoPicture* picture)
++{
++  const auto convert = DVHDR10PlusToDovi::SDRFunction();
++  dvvk_sdr_video video{};
++  const char* refused = DVBRIDGE::EngineVideoRefuses(m_processInfo.GetVideoSettings());
++  if (!refused && (picture->iFlags & DVP_FLAG_INTERLACED))
++    refused = "its pictures are interlaced";
++  if (!refused && m_dvEngineSDR)
++    refused = !convert ? "the engine has no SDR video metadata" : SDRVideo(*picture, video);
++  if (!refused && m_dvEngineSDR)
++  {
++    std::vector<uint8_t> key(sizeof(video));
++    std::memcpy(key.data(), &video, sizeof(video));
++    if (!m_dvPlainStatic.Data() || key != m_dvPlainKey)
++    {
++      std::vector<uint64_t> buffer(DVVK_HDR10PLUS_DOVI_BYTES / sizeof(uint64_t));
++      size_t size = 0;
++      if (convert(&video, buffer.data(), DVVK_HDR10PLUS_DOVI_BYTES, &size) == 0 &&
++          m_dvPlainStatic.Assign(reinterpret_cast<const uint8_t*>(buffer.data()), size))
++      {
++        m_dvPlainKey = std::move(key);
++        static constexpr const char* matrices[] = {"?", "BT.709", "BT.601", "BT.2020"};
++        CLog::Log(LOGINFO, "Engine video: an SDR video through the SDR output ({}-bit, {}, {} "
++                  "range)", video.depth, matrices[video.matrix],
++                  video.full_range ? "full" : "limited");
++      }
++      else
++      {
++        m_dvPlainStatic.Reset();
++        refused = "the engine made no metadata for it";
++      }
++    }
++    if (!refused)
++    {
++      picture->doviMetadata = m_dvPlainStatic;
++      picture->doviPlain = DVBRIDGE::PLAIN_SDR;
++    }
++  }
++  if (!refused && !picture->doviMetadata.Data())
++    refused = "no metadata for its picture (BT.2020 limited-range 10-bit only)";
++  if (!refused)
++  {
++    m_dvEngineAttached = true;
++    return;
++  }
++  picture->doviMetadata.Reset();
++  picture->doviPlain = DVBRIDGE::PLAIN_NONE;
++  if (m_dvEngineAttached)
++    DVBRIDGE::DeclineEngineVideo(refused);
++  else
++    CLog::Log(LOGINFO, "Engine video: this {} video plays through Kodi's renderer: {}",
++              m_dvEngineSDR ? "SDR" : "HDR10", refused);
++  m_dvEngineSDR = m_dvEngineHDR10 = false;
+ }
+ 
+ void CDVDVideoCodecFFmpeg::ConvertHDR10Plus(VideoPicture* picture,
+@@ -1810,11 +1930,14 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   }
+   // The SDR output's static metadata for an HDR10 or HLG picture, and for an HDR10+ one whose
+   // title could not be converted; an HDR10 one's as Dolby Vision.
+-  if ((m_dvPlainPQ || m_dvPlainHLG || m_dvStaticDV) && !pVideoPicture->doviMetadata.Data() &&
++  if ((m_dvPlainPQ || m_dvPlainHLG || m_dvStaticDV || m_dvEngineHDR10) &&
++      !pVideoPicture->doviMetadata.Data() &&
+       (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+        pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+        pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HLG))
+     AttachPlainMetadata(pVideoPicture);
++  if (m_dvEngineSDR || m_dvEngineHDR10)
++    AttachEngineVideo(pVideoPicture);
+ #endif
+ 
+   if (pVideoPicture->iRepeatPicture)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 6be4c47a42..e2247d92c5 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -118,6 +118,13 @@ protected:
+   CDVMetadataBuffer m_dvPlainStatic;   // dvvk_hdr10_to_dovi's metadata ...
+   std::vector<uint8_t> m_dvPlainKey;   // ... and what it was made from
+   void AttachPlainMetadata(VideoPicture* picture);
++  // DVBRIDGE::EngineVideo: an SDR video with dvvk_sdr_to_dovi's metadata (in m_dvPlainStatic),
++  // an HDR10 one with the static metadata above, shown by the engine as they are. Attached: a
++  // picture went to the engine, so one it cannot take restarts the title without it.
++  bool m_dvEngineSDR{false};
++  bool m_dvEngineHDR10{false};
++  bool m_dvEngineAttached{false};
++  void AttachEngineVideo(VideoPicture* picture);
+ #endif
+   void Dispose();
+   CDVDVideoCodec::VCReturn HandleHwFatal();
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVHDR10PlusToDovi.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVHDR10PlusToDovi.h
+index e818ba70a6..faa38d4e0f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVHDR10PlusToDovi.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVHDR10PlusToDovi.h
+@@ -27,11 +27,16 @@ namespace DVHDR10PlusToDovi
+ using Convert = decltype(&dvvk_hdr10plus_to_dovi);
+ // A video with static metadata only (HDR10, HLG), for the SDR output: dvvk_hdr10_to_dovi.
+ using ConvertStatic = decltype(&dvvk_hdr10_to_dovi);
++// An SDR video, for the engine's SDR output (DVBRIDGE::EngineSDROutput): dvvk_sdr_to_dovi.
++using ConvertSDR = decltype(&dvvk_sdr_to_dovi);
+ 
+ struct Functions
+ {
+   Convert convert{nullptr};
+   ConvertStatic convertStatic{nullptr};
++  ConvertSDR convertSDR{nullptr};
++  // dvvk_hdr10_flags: DVVK_HDR10_SOURCE, an HDR10 video's own signal (EngineHDR10Output).
++  uint32_t hdr10Flags{0};
+ };
+ 
+ //! The library's converters, each nullptr without it (no library, another ABI, or an engine
+@@ -54,12 +59,17 @@ inline const Functions& Library()
+       functions.convert = reinterpret_cast<Convert>(dlsym(handle, "dvvk_hdr10plus_to_dovi"));
+       functions.convertStatic =
+           reinterpret_cast<ConvertStatic>(dlsym(handle, "dvvk_hdr10_to_dovi"));
++      functions.convertSDR = reinterpret_cast<ConvertSDR>(dlsym(handle, "dvvk_sdr_to_dovi"));
++      if (auto flags = reinterpret_cast<uint32_t (*)()>(dlsym(handle, "dvvk_hdr10_flags")))
++        functions.hdr10Flags = flags();
+     }
+     if (!functions.convert && !functions.convertStatic)
+       dlclose(handle);
+-    CLog::Log(LOGINFO, "Vulkan engine {}: HDR10+ to Dolby Vision {}, HDR10 and HLG metadata {}",
++    CLog::Log(LOGINFO, "Vulkan engine {}: HDR10+ to Dolby Vision {}, HDR10 and HLG metadata {}, "
++              "SDR video metadata {}, HDR10 flags {:#x}",
+               library, functions.convert ? "available" : "not available",
+-              functions.convertStatic ? "available" : "not available");
++              functions.convertStatic ? "available" : "not available",
++              functions.convertSDR ? "available" : "not available", functions.hdr10Flags);
+   });
+   return functions;
+ }
+@@ -74,6 +84,11 @@ inline ConvertStatic StaticFunction()
+   return Library().convertStatic;
+ }
+ 
++inline ConvertSDR SDRFunction()
++{
++  return Library().convertSDR;
++}
++
+ inline bool Available()
+ {
+   return Function() != nullptr;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h
+index 77e87c0a91..b86daa200b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h
+@@ -55,6 +55,9 @@ inline std::atomic<bool> pictureSDRBT2020{false};
+ // it for the output it begins (OutputMode HDR10 where the connector has it)
+ // and clears it at the end; the engine reads it for every frame.
+ inline std::atomic<bool> playbackTunnelHDR10{false};
++// With it, an HDR10 video the engine shows as it is (DVBRIDGE::PLAIN_HDR10): the engine's
++// HDR10 with DVVK_HDR10_SOURCE, the video's own signal.
++inline std::atomic<bool> playbackHDR10Source{false};
+ 
+ // Dolby Vision -> HDR10+ (OutputMode HDR10Plus): the tunnel's HDR10 output
+ // (playbackTunnelHDR10 is set too) with the engine in DVVK_OUTPUT_HDR10PLUS and
+@@ -115,6 +118,10 @@ inline std::atomic<bool> playbackHDR10PlusToDV{false};
+ // output where Kodi would tone-map them (true), or left to Kodi's tone mapping.
+ inline std::atomic<bool> playbackHDRSourcesSDR{true};
+ 
++// Settings > Player > Dolby Vision > SDR and HDR10 videos through the engine
++// (dvbridge.enginevideo), latched per video (DVBRIDGE::EngineVideo).
++inline std::atomic<bool> playbackEngineVideo{false};
++
+ // The video OSD's Output mode (CGUIDialogVideoSettings, during playback): another output for
+ // the playing title alone, applied over the settings above when that title's playback is
+ // prepared (SelectOutputSettings) and forgotten when playback stops. The settings are not
+@@ -362,6 +369,7 @@ inline void SelectOutputSettings(const std::string& path)
+   playbackFallback.store(!settings || settings->GetBool("dvbridge.outputfallback"));
+   playbackHDR10PlusToDV.store(settings && settings->GetInt("dvbridge.hdr10plussources") == 1);
+   playbackHDRSourcesSDR.store(!settings || settings->GetInt("dvbridge.sdrsources") == 0);
++  playbackEngineVideo.store(settings && settings->GetBool("dvbridge.enginevideo"));
+   playbackHDR10ToDV.store(false);
+   playbackPlainSDR.store(false);
+   playbackSourceHDR10Plus.store(false);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index e4fe7aa7f2..3a56a18b49 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ class CDVDStreamInfo;
++class CVideoSettings;
+ class VideoPicture;
+ 
+ namespace DVBRIDGE
+@@ -23,11 +24,30 @@ bool ConvertsHDR10Plus();
+ bool ExpectsHDR10PlusOutput(const CDVDStreamInfo& stream);
+ 
+ // VideoPicture::doviPlain: the picture's metadata was made for a video without Dolby Vision
+-// that the SDR output shows (HDR10 or HDR10+, whose codes are PQ; or HLG).
+-enum : unsigned char { PLAIN_NONE = 0, PLAIN_PQ = 1, PLAIN_HLG = 2 };
++// that the SDR output shows (HDR10 or HDR10+, whose codes are PQ; or HLG), or that the engine
++// shows as it is (EngineVideo): an SDR video through the SDR output, an HDR10 one as HDR10.
++enum : unsigned char
++{
++  PLAIN_NONE = 0,
++  PLAIN_PQ = 1,
++  PLAIN_HLG = 2,
++  PLAIN_SDR = 3,
++  PLAIN_HDR10 = 4
++};
+ // HDR10, HDR10+ and HLG videos are shown by the SDR output here (the window's
+ // PlainSourceSDR): the display is one Kodi would tone-map this video for (hlg: an HLG one).
+ bool PlainSourceOutput(bool hlg);
++// dvbridge.enginevideo, or KODI_ENGINE_VIDEO=1: the engine shows SDR videos (EngineSDROutput) and, where the TV takes
++// HDR10, HDR10 ones (EngineHDR10Output). A video or setting it does not take plays through
++// Kodi's renderer, with a log line saying why.
++bool EngineVideo();
++bool EngineSDROutput();
++bool EngineHDR10Output();
++// The video settings the engine does not apply to such a video (nullptr: none of them).
++const char* EngineVideoRefuses(const CVideoSettings& settings);
++// A video the engine shows cannot go on there: the title restarts where it is through
++// Kodi's renderer, and the next one tries the engine again.
++void DeclineEngineVideo(const char* reason);
+ 
+ // Set around a refresh-rate switch made for a stream that will use native output, so the
+ // window system can leave the mode change for the bridge's first commit (one HDMI change).
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index bc38b9eb4b..b4a40aae7c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -172,7 +172,9 @@ bool CDVBridgeGLES::PrepareHardware(const Layer& decoded, const AVFrame* enhance
+     const dv_source_input input{sizeof(dv_source_input),
+         base.format == Format::NV12 ? DV_SOURCE_INPUT_NV12 : DV_SOURCE_INPUT_P010,
+         base.format == Format::NV12 ? 8u : 10u,
+-        base.hlg ? DV_SOURCE_TRANSFER_HLG : DV_SOURCE_TRANSFER_PQ};
++        base.hlg   ? DV_SOURCE_TRANSFER_HLG
++        : base.sdr ? DV_SOURCE_TRANSFER_SDR
++                   : DV_SOURCE_TRANSFER_PQ};
+     const int result = m_source->Prepare(base.vaDisplay, base.vaSurface, base.vaOwner, enhancement,
+                                          metadata.Data(), metadata.Size(), static_cast<int64_t>(base.pts),
+                                          placement, input, overlay && overlay->texture ? overlay : nullptr,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 2b88f00a5e..c9caf69954 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -46,6 +46,8 @@ public:
+     uint64_t sequence{0};
+     // A plain HLG video's picture (VideoPicture::doviPlain): its codes are HLG, not PQ.
+     bool hlg{false};
++    // An SDR video shown as it is (DV_SOURCE_TRANSFER_SDR).
++    bool sdr{false};
+   };
+ 
+   CDVBridgeGLES() = default;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+index f6f74b12a6..1d78ba16c1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+@@ -176,6 +176,16 @@ void CDVPrivateVulkan::TitleRefused(unsigned pictures)
+   DVBRIDGE::RestartForOutput();
+ }
+ 
++void CDVPrivateVulkan::TitleDeclined(const char* reason)
++{
++  int none = 0;
++  if (!titleWithout.compare_exchange_strong(none, 1))
++    return;
++  CLog::Log(LOGINFO, "Engine video: {}; this title plays through Kodi's renderer from here, "
++            "the next one tries the engine again", reason);
++  DVBRIDGE::RestartForOutput();
++}
++
+ void CDVPrivateVulkan::VideoConfigured()
+ {
+   int restarting = 1;
+@@ -364,6 +374,22 @@ dvvk_output_mode SdrMode(bool hlg, bool bt2020)
+     mode.flags |= DVVK_SDR_BT2020;
+   return mode;
+ }
++
++// An SDR video shown as it is (DVVK_SDR_VIDEO): its codes are the display's, so of the
++// display only the range applies; 8-bit samples stay whole codes.
++dvvk_output_mode SdrVideoMode(unsigned bits)
++{
++  dvvk_output_mode mode{};
++  mode.mode = DVVK_OUTPUT_SDR;
++  mode.flags = DVVK_SDR_VIDEO;
++  auto* window = CServiceBroker::GetWinSystem();
++  if (EnvIs("DV_SDR_RANGE", "limited") ||
++      (!EnvIs("DV_SDR_RANGE", "full") && window && window->UseLimitedColor()))
++    mode.flags |= DVVK_SDR_LIMITED;
++  if (bits == 8 || EnvIs("DV_SDR_DITHER", "0"))
++    mode.flags |= DVVK_SDR_NO_DITHER;
++  return mode;
++}
+ } // namespace
+ 
+ namespace
+@@ -500,10 +526,13 @@ void CDVPrivateVulkan::SelectOutputMode()
+ {
+   const uint32_t want = WantedOutputMode();
+   const bool bt2020 = want == DVVK_OUTPUT_SDR && DVBRIDGE::playbackSDRBT2020.load();
++  const bool hdr10Source = want == DVVK_OUTPUT_HDR10 && DVBRIDGE::playbackHDR10Source.load();
+   const DVBRIDGE::LLDVTarget lldv =
+       want == DVVK_OUTPUT_LLDV ? DVBRIDGE::CurrentLLDVTarget() : DVBRIDGE::LLDVTarget{};
+   if (want == m_outputMode &&
+-      (want != DVVK_OUTPUT_SDR || (m_sourceHLG == m_outputHLG && bt2020 == m_outputBT2020)) &&
++      (want != DVVK_OUTPUT_SDR || (m_sourceHLG == m_outputHLG && m_sourceSDR == m_outputSDR &&
++                                   bt2020 == m_outputBT2020)) &&
++      (want != DVVK_OUTPUT_HDR10 || hdr10Source == m_outputHDR10Source) &&
+       (want != DVVK_OUTPUT_LLDV || lldv == m_outputLLDV))
+     return;
+   // (refused: the title is restarting with another output)
+@@ -523,7 +552,7 @@ void CDVPrivateVulkan::SelectOutputMode()
+   dvvk_output_mode mode{};
+   mode.mode = want;
+   if (want == DVVK_OUTPUT_SDR)
+-    mode = SdrMode(m_sourceHLG, bt2020);
++    mode = m_sourceSDR ? SdrVideoMode(m_sourceBits) : SdrMode(m_sourceHLG, bt2020);
+   if (want == DVVK_OUTPUT_LLDV)
+   {
+     // The TV's own primaries before the mode: its black's limit depends on the VSVDB's version.
+@@ -554,7 +583,9 @@ void CDVPrivateVulkan::SelectOutputMode()
+   }
+   // HDR10 Rendering Reference where asked for; where the engine refuses it, the Master Reference
+   // conversion (still the HDR10 output) for the rest of this engine.
+-  if (want == DVVK_OUTPUT_HDR10 && m_hdr10Target)
++  if (hdr10Source)
++    mode.flags = DVVK_HDR10_SOURCE;
++  else if (want == DVVK_OUTPUT_HDR10 && m_hdr10Target)
+     mode = m_hdr10TargetMode;
+   int result = m_setOutputMode(m_engine, &mode);
+   if (result != 0 && (mode.flags & DVVK_HDR10_TARGET))
+@@ -581,12 +612,18 @@ void CDVPrivateVulkan::SelectOutputMode()
+   }
+   m_outputMode = want;
+   m_outputHLG = want == DVVK_OUTPUT_SDR && m_sourceHLG;
++  m_outputSDR = want == DVVK_OUTPUT_SDR && m_sourceSDR;
++  m_outputHDR10Source = hdr10Source;
+   m_outputBT2020 = bt2020;
+   m_outputLLDV = {};
+   const bool target = (mode.flags & DVVK_HDR10_TARGET) != 0;
+   CDVPlaybackInfo::SetTarget(target ? m_hdr10TargetName : std::string());
+   CDVPlaybackInfo::outputTarget.store(target ? CDVPlaybackInfo::TARGET : 0u);
+-  if (want == DVVK_OUTPUT_SDR)
++  if (m_outputSDR)
++    CLog::Log(LOGINFO, "Vulkan engine output: SDR of an SDR video as it is (BT.709, {} range, {})",
++              mode.flags & DVVK_SDR_LIMITED ? "limited" : "full",
++              mode.flags & DVVK_SDR_NO_DITHER ? "rounded" : "dithered");
++  else if (want == DVVK_OUTPUT_SDR)
+     CLog::Log(LOGINFO, "Vulkan engine output: SDR{} ({}, {}, white {:.0f} cd/m2{}, {} range, {})",
+               m_outputHLG ? " of an HLG video" : "", bt2020 ? "BT.2020" : "BT.709",
+               mode.flags & DVVK_SDR_POWER
+@@ -598,6 +635,9 @@ void CDVPrivateVulkan::SelectOutputMode()
+                   : "",
+               mode.flags & DVVK_SDR_LIMITED ? "limited" : "full",
+               mode.flags & DVVK_SDR_NO_DITHER ? "rounded" : "dithered");
++  else if (hdr10Source)
++    CLog::Log(LOGINFO, "Vulkan engine output: HDR10 of an HDR10 video as it is, its own signal "
++              "(BT.2020 PQ, 12-bit 4:2:2 through the tunnel)");
+   else if (target)
+     CLog::Log(LOGINFO, "Vulkan engine output: HDR10, Rendering Reference (CroqueMr's CB1 Expert) "
+               "to the display {} (BT.2020 PQ, 12-bit 4:2:2 through the tunnel)", m_hdr10TargetName);
+@@ -1107,6 +1147,9 @@ bool CDVPrivateVulkan::Repeats(unsigned blSurface, unsigned elSurface, const voi
+       m_outputMode == DVVK_OUTPUT_HDR10PLUS || WantedOutputMode() != m_outputMode ||
+       m_last.outputMode != m_outputMode ||
+       (input.transfer == DV_SOURCE_TRANSFER_HLG) != m_outputHLG ||
++      (input.transfer == DV_SOURCE_TRANSFER_SDR) != m_outputSDR ||
++      (m_outputMode == DVVK_OUTPUT_HDR10 &&
++       m_outputHDR10Source != DVBRIDGE::playbackHDR10Source.load()) ||
+       (m_outputMode == DVVK_OUTPUT_SDR && m_outputBT2020 != DVBRIDGE::playbackSDRBT2020.load()))
+     return false;
+   const dvvk_frame frame = Frame(blSurface, elSurface, metadata, size, pts, geometry, input, refresh, nullptr);
+@@ -1212,13 +1255,17 @@ int CDVPrivateVulkan::Render(unsigned slot, unsigned blSurface, unsigned elSurfa
+     m_cb1Refresh = frame.plan.refresh != 0;
+   uint64_t ticket = 0;
+   m_sourceHLG = input.transfer == DV_SOURCE_TRANSFER_HLG;
++  m_sourceSDR = input.transfer == DV_SOURCE_TRANSFER_SDR;
++  m_sourceBits = input.bit_depth;
+   SelectOutputMode();
+   SelectScaler(geometry);
+   // The display's signal is the window's (the tunnel, or an ordinary picture for SDR): a
+   // picture of the other kind is never written, whatever kept the engine from changing.
+   if ((m_outputMode == DVVK_OUTPUT_SDR) != (WantedOutputMode() == DVVK_OUTPUT_SDR) ||
+       (m_outputMode == DVVK_OUTPUT_LLDV) != (WantedOutputMode() == DVVK_OUTPUT_LLDV) ||
+-      m_sourceHLG != m_outputHLG ||
++      m_sourceHLG != m_outputHLG || m_sourceSDR != m_outputSDR ||
++      (m_outputMode == DVVK_OUTPUT_HDR10 &&
++       m_outputHDR10Source != DVBRIDGE::playbackHDR10Source.load()) ||
+       (m_outputMode == DVVK_OUTPUT_SDR && m_outputBT2020 != DVBRIDGE::playbackSDRBT2020.load()))
+     return -1;
+   const int result = m_submit(m_engine, &frame, &ticket);
+@@ -1365,6 +1412,8 @@ bool CDVPrivateVulkan::Close()
+     // an engine made again starts in Dolby Vision
+     m_outputMode = DVVK_OUTPUT_DV;
+     m_outputHLG = false;
++    m_outputSDR = false;
++    m_outputHDR10Source = false;
+     m_outputBT2020 = false;
+     m_outputLLDV = {};
+     DVBRIDGE::pictureSDRBT2020.store(false);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+index d7e9a5575c..b196a39fd7 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+@@ -74,6 +74,10 @@ public:
+    * base-layer playback, as for StartFailed(), but nothing counts against
+    * the engine. Logged once. */
+   static void TitleRefused(unsigned pictures);
++  /* An SDR or HDR10 video the engine shows as it is (DVBRIDGE::EngineVideo)
++   * meets what it does not take (reason): the title restarts through Kodi's
++   * renderer, as for TitleRefused(). Logged once. */
++  static void TitleDeclined(const char* reason);
+   /* The window's view of playback, for StartFailed(): a video configured its
+    * output, and no video is playing any more. */
+   static void VideoConfigured();
+@@ -161,6 +165,13 @@ private:
+   // engine's mode was set for (DVVK_SDR_HLG).
+   bool m_sourceHLG{false};
+   bool m_outputHLG{false};
++  // ... of an SDR video as it is (DV_SOURCE_TRANSFER_SDR, DVVK_SDR_VIDEO), with its samples'
++  // bits (8: rounded, as the engine needs no dither for them).
++  bool m_sourceSDR{false};
++  bool m_outputSDR{false};
++  unsigned m_sourceBits{10};
++  // HDR10 of an HDR10 video as it is (DVBRIDGE::playbackHDR10Source, DVVK_HDR10_SOURCE).
++  bool m_outputHDR10Source{false};
+   // ... and in BT.2020 (DVBRIDGE::playbackSDRBT2020, DVVK_SDR_BT2020).
+   bool m_outputBT2020{false};
+   // HDR10 Rendering Reference (DV_HDR10_TARGET=1, read when the engine starts): the HDR10
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 88908df8e0..dbc46cc8fb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -119,6 +119,10 @@ bool CRendererVAAPIGLES::Configure(const VideoPicture& picture, float fps, unsig
+     }
+   }
+ 
++#ifdef HAVE_DVBRIDGE
++  m_dvEngineVideo = picture.doviPlain == DVBRIDGE::PLAIN_SDR ||
++                    picture.doviPlain == DVBRIDGE::PLAIN_HDR10;
++#endif
+   return CLinuxRendererGLES::Configure(picture, fps, orientation);
+ }
+ 
+@@ -180,8 +184,17 @@ bool CRendererVAAPIGLES::RenderHook(int idx)
+ }
+ 
+ #ifdef HAVE_DVBRIDGE
++void CRendererVAAPIGLES::CheckEngineVideo() const
++{
++  if (!m_dvEngineVideo)
++    return;
++  if (const char* reason = DVBRIDGE::EngineVideoRefuses(m_videoSettings))
++    DVBRIDGE::DeclineEngineVideo(reason);
++}
++
+ bool CRendererVAAPIGLES::RenderDVBridge(int idx)
+ {
++  CheckEngineVideo();
+   // Native decoder surfaces only. Postprocessed/cropped/rotated images need
+   // their own explicit metadata/geometry mapping and must not fall back here.
+   if (!m_isVAAPIBuffer || m_textureTarget != GL_TEXTURE_2D || m_renderOrientation != 0)
+@@ -210,6 +223,7 @@ bool CRendererVAAPIGLES::RenderDVBridge(int idx)
+   layer.pairedSiting = picture->DVDPic.doviElSkipped;
+   layer.sequence = buffer.doviSequence;
+   layer.hlg = picture->DVDPic.doviPlain == DVBRIDGE::PLAIN_HLG;
++  layer.sdr = picture->DVDPic.doviPlain == DVBRIDGE::PLAIN_SDR;
+   if (m_sourceRect.x1 != 0 || m_sourceRect.y1 != 0 ||
+       m_sourceRect.Width() != m_sourceWidth || m_sourceRect.Height() != m_sourceHeight)
+     return false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+index a3bb324803..98c892c684 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+@@ -51,6 +51,10 @@ protected:
+   bool RenderHook(int idx) override;
+ #ifdef HAVE_DVBRIDGE
+   bool RenderDVBridge(int idx) override;
++  // An SDR or HDR10 video the engine shows as it is (DVBRIDGE::EngineVideo): a video setting
++  // it does not apply gives the title back to Kodi's renderer.
++  void CheckEngineVideo() const;
++  bool m_dvEngineVideo{false};
+ #endif
+   void AfterRenderHook(int idx) override;
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/source_input.h b/xbmc/cores/VideoPlayer/VideoRenderers/source_input.h
+index 7b73cdd628..73624237bd 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/source_input.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/source_input.h
+@@ -3,8 +3,9 @@
+ #define DV_SOURCE_INPUT_H
+ #include <stdint.h>
+ enum {DV_SOURCE_INPUT_P010=1,DV_SOURCE_INPUT_NV12=2};
+-/* transfer: what the picture's codes are. PQ (Dolby Vision, HDR10, HDR10+), or HLG for a
+- * plain HLG video the SDR output shows (its metadata is dvvk_hdr10_to_dovi's). */
+-enum {DV_SOURCE_TRANSFER_PQ=0,DV_SOURCE_TRANSFER_HLG=1};
++/* transfer: what the picture's codes are. PQ (Dolby Vision, HDR10, HDR10+), HLG for a
++ * plain HLG video the SDR output shows (its metadata is dvvk_hdr10_to_dovi's), or SDR for an
++ * SDR video it shows as it is (dvvk_sdr_to_dovi's). */
++enum {DV_SOURCE_TRANSFER_PQ=0,DV_SOURCE_TRANSFER_HLG=1,DV_SOURCE_TRANSFER_SDR=2};
+ typedef struct {uint32_t size,format,bit_depth,transfer;} dv_source_input;
+ #endif
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 717614b64d..3b3281e595 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -61,6 +61,7 @@ extern "C"
+ #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+ #endif
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
++#include "cores/VideoSettings.h"
+ #include "drm/DRMAtomic.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "messaging/ApplicationMessenger.h"
+@@ -1063,11 +1064,14 @@ bool NativeDVEligible(bool source, bool software, bool interlaced, bool stereo,
+   // The Vulkan engine is the only Dolby Vision renderer: without it (its library missing, or it
+   // did not start), Dolby Vision titles play as plain base-layer video. The output is the
+   // selected one, or the one this connection has in its place (DVOutput); a video without
+-  // Dolby Vision (plain) has the SDR output alone.
++  // Dolby Vision (plain) has the SDR output alone, or the engine's own for an SDR or HDR10
++  // video shown as it is.
+   const bool available =
+       window && CDVPrivateVulkan::Usable() &&
+-      (plain ? window->PlainSourceSDR(plain == DVBRIDGE::PLAIN_HLG)
+-             : window->DVOutput() != DVBRIDGE::OutputMode::Disabled);
++      (plain == DVBRIDGE::PLAIN_SDR     ? DVBRIDGE::EngineSDROutput()
++       : plain == DVBRIDGE::PLAIN_HDR10 ? DVBRIDGE::EngineHDR10Output()
++       : plain ? window->PlainSourceSDR(plain == DVBRIDGE::PLAIN_HLG)
++               : window->DVOutput() != DVBRIDGE::OutputMode::Disabled);
+   return DVBRIDGE::Eligible(available, available, source, software, interlaced, stereo);
+ }
+ } // namespace
+@@ -1483,6 +1487,53 @@ bool DVBRIDGE::PlainSourceOutput(bool hlg)
+   return window && window->PlainSourceSDR(hlg) && CDVPrivateVulkan::Usable();
+ }
+ 
++bool DVBRIDGE::EngineVideo()
++{
++  static const bool forced = [] {
++    const char* value = std::getenv("KODI_ENGINE_VIDEO");
++    return value && std::strcmp(value, "1") == 0;
++  }();
++  return forced || playbackEngineVideo.load();
++}
++
++bool DVBRIDGE::EngineSDROutput()
++{
++  auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  return EngineVideo() && window && window->SupportsSDROutput() && CDVPrivateVulkan::Usable() &&
++         (CDVPrivateVulkan::SDRFlags() & DVVK_SDR_VIDEO) && DVHDR10PlusToDovi::SDRFunction();
++}
++
++bool DVBRIDGE::EngineHDR10Output()
++{
++  auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  return EngineVideo() && window && window->ShowsHDR(false) && window->SupportsTunnelHDR10() &&
++         CDVPrivateVulkan::Usable() &&
++         (DVHDR10PlusToDovi::Library().hdr10Flags & DVVK_HDR10_SOURCE) &&
++         DVHDR10PlusToDovi::StaticFunction();
++}
++
++const char* DVBRIDGE::EngineVideoRefuses(const CVideoSettings& settings)
++{
++  // The engine places the whole picture, scaled bilinearly, and changes nothing of it.
++  if (settings.m_ViewMode != ViewModeNormal || settings.m_CustomZoomAmount != 1.0f ||
++      settings.m_CustomPixelRatio != 1.0f || settings.m_CustomVerticalShift != 0.0f ||
++      settings.m_CustomNonLinStretch)
++    return "a zoom or view mode is set";
++  if (settings.m_Brightness != 50.0f || settings.m_Contrast != 50.0f)
++    return "brightness or contrast is set";
++  if (settings.m_ScalingMethod != VS_SCALINGMETHOD_LINEAR &&
++      settings.m_ScalingMethod != VS_SCALINGMETHOD_AUTO)
++    return "a scaler other than bilinear is set";
++  if (settings.m_Orientation != 0)
++    return "a rotation is set";
++  return nullptr;
++}
++
++void DVBRIDGE::DeclineEngineVideo(const char* reason)
++{
++  CDVPrivateVulkan::TitleDeclined(reason);
++}
++
+ bool DVBRIDGE::DolbyVisionOutput()
+ {
+   auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+@@ -1933,7 +1984,9 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+   // An output already begun stays what it is; a new one is the video's (DVOutput; the SDR
+   // output for a video without Dolby Vision). The tunnel is 3840x2160; SDR output takes
+   // the mode's size where the engine does.
+-  const auto output = m_dvPlainVideo ? DVBRIDGE::OutputMode::SDR : DVOutput();
++  const auto output = m_dvPlainVideo == DVBRIDGE::PLAIN_HDR10 ? DVBRIDGE::OutputMode::HDR10
++                     : m_dvPlainVideo                       ? DVBRIDGE::OutputMode::SDR
++                                                            : DVOutput();
+   const bool sdr = m_dvState.Captured() ? !m_dvState.Tunnel()
+                                         : output == DVBRIDGE::OutputMode::SDR;
+   const auto sized = [](int value) { return value >= 64 && value <= 4096 && value % 4 == 0; };
+@@ -1962,7 +2015,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+     ReportFallback(DVBRIDGE::playbackMode.load(), output);
+   // SDR output: the engine converts, the scanout is an ordinary picture (BT.2020 where asked
+   // for and the link has it).
+-  const bool bt2020 = sdr && SDRBT2020();
++  const bool bt2020 = sdr && m_dvPlainVideo != DVBRIDGE::PLAIN_SDR && SDRBT2020();
+   DVBRIDGE::playbackSDRBT2020.store(bt2020);
+   m_dvSDRBT2020Failures = 0;
+   if (DVBRIDGE::playbackSDR.exchange(sdr) != sdr && sdr)
+@@ -1980,9 +2033,11 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+     CLog::Log(LOGINFO, "DVBridge output: player-led Dolby Vision through the tunnel (Vulkan "
+               "engine, DVBRIDGE_TUNNEL_FORMAT lldv, {} useful bits)", lldvTarget.bits);
+   // HDR10 through the tunnel is the tunnel's output with the engine in HDR10.
+-  const bool tunnelHDR10 = !sdr && TunnelHDR10Selected();
++  const bool hdr10Source = !sdr && m_dvPlainVideo == DVBRIDGE::PLAIN_HDR10;
++  DVBRIDGE::playbackHDR10Source.store(hdr10Source);
++  const bool tunnelHDR10 = !sdr && (TunnelHDR10Selected() || hdr10Source);
+   // HDR10+ on top where asked for and the TV has it (else HDR10), with the TV's version.
+-  const bool tunnelHDR10Plus = tunnelHDR10 &&
++  const bool tunnelHDR10Plus = tunnelHDR10 && !hdr10Source &&
+                                DVBRIDGE::playbackMode.load() == DVBRIDGE::OutputMode::HDR10Plus &&
+                                SupportsTunnelHDR10Plus();
+   DVBRIDGE::playbackHDR10PlusFlags.store(
+@@ -2004,7 +2059,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+ {
+   m_dvVideo = picture != nullptr;
+-  m_dvPlainVideo = picture && picture->doviPlain != DVBRIDGE::PLAIN_NONE;
++  m_dvPlainVideo = picture ? picture->doviPlain : unsigned{DVBRIDGE::PLAIN_NONE};
+   if (picture)
+   {
+     CDVPrivateVulkan::VideoConfigured();
+@@ -2113,6 +2168,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge()
+   DVBRIDGE::playbackSDR.store(false);
+   DVBRIDGE::playbackSDRBT2020.store(false);
+   DVBRIDGE::playbackTunnelHDR10.store(false);
++  DVBRIDGE::playbackHDR10Source.store(false);
+   DVBRIDGE::PublishTunnelHDR10(nullptr);
+   // HDR10+ ends with the output (the restore commit clears HDR10PLUS_METADATA).
+   DVBRIDGE::playbackTunnelHDR10Plus.store(false);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index fb8d7a291c..4956f07847 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -225,8 +225,9 @@ private:
+   bool m_dvMenuModeset = false;
+   bool m_dvMenuFailed = false;
+   bool m_dvVideo = false;
+-  // The video configured has no Dolby Vision (VideoPicture::doviPlain): the SDR output's.
+-  bool m_dvPlainVideo = false;
++  // The video configured has no Dolby Vision (VideoPicture::doviPlain): the SDR output's, or
++  // the engine's HDR10 for PLAIN_HDR10.
++  unsigned char m_dvPlainVideo = 0;
+ #endif
+ };
+ 
