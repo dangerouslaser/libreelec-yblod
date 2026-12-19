@@ -504,6 +504,21 @@ int dvvk_hdr10plus_to_dovi(const void *hdr10plus, size_t size, const dvvk_hdr10_
  * container's (L9). Every picture of the video takes the same bytes.
  * Returns as dvvk_hdr10plus_to_dovi (0, -1, -3). */
 int dvvk_hdr10_to_dovi(const dvvk_hdr10_static *hdr10, void *out, size_t capacity, size_t *out_size);
+/* An ordinary SDR video (8-bit NV12 or 10-bit P010 4:2:0 Y'CbCr) as Dolby
+ * Vision metadata (an optional symbol; no engine needed): an identity
+ * composer at the samples' depth and the video's Y'CbCr to R'G'B' matrix
+ * and range. Every picture of the video takes the same bytes. Returns 0
+ * and *out_size; -1 invalid input (NULL, a depth or matrix not below, a
+ * reserved word not 0); -3 capacity too small (DVVK_HDR10PLUS_DOVI_BYTES
+ * always suffices). */
+enum { DVVK_MATRIX_BT709 = 1, DVVK_MATRIX_BT601 = 2, DVVK_MATRIX_BT2020 = 3 };
+typedef struct {
+    uint32_t matrix;          /* DVVK_MATRIX_*: BT.601 is SMPTE 170M's and BT.470 BG's; BT.2020 non-constant luminance */
+    uint32_t full_range;      /* 1: codes 0 .. 2^depth - 1; 0: limited (16 .. 235 at 8 bits) */
+    uint32_t depth;           /* 8 or 10: the decoded samples' bits */
+    uint32_t reserved[5];
+} dvvk_sdr_video;
+int dvvk_sdr_to_dovi(const dvvk_sdr_video *video, void *out, size_t capacity, size_t *out_size);
 
 /* Decoded surfaces are imported once and then known by their VASurfaceID
  * until a reset: reset whenever the decoder's surface pool changes (a new
@@ -537,6 +552,7 @@ DVVK_STATIC_ASSERT(offsetof(dvvk_hdr10plus_metadata, average_maxrgb) == 72, "dvv
 DVVK_STATIC_ASSERT(sizeof(dvvk_hdr10_static) == 20, "dvvk_hdr10_static layout");
 DVVK_STATIC_ASSERT(offsetof(dvvk_hdr10_static, primaries) == 12, "dvvk_hdr10_static layout");
 DVVK_STATIC_ASSERT(sizeof(dvvk_hdr10plus_dovi_info) == 36, "dvvk_hdr10plus_dovi_info layout");
+DVVK_STATIC_ASSERT(sizeof(dvvk_sdr_video) == 32, "dvvk_sdr_video layout");
 DVVK_STATIC_ASSERT(sizeof(dvvk_display_primaries) == 40, "dvvk_display_primaries layout");
 DVVK_STATIC_ASSERT(sizeof(dvvk_lldv_display) == 144, "dvvk_lldv_display layout");
 DVVK_STATIC_ASSERT(offsetof(dvvk_lldv_display, peak_nits) == 16, "dvvk_lldv_display layout");

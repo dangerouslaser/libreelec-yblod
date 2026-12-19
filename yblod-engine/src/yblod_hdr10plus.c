@@ -13,6 +13,7 @@
  *   composer, L1 and L6; include/dv_engine_vk.h dvvk_hdr10plus_to_dovi).
  * - yb_hdr10_to_dovi: the same metadata for a video without dynamic
  *   metadata (HDR10, HLG), without L1 (dvvk_hdr10_to_dovi; YBLOD's own).
+ * - yb_sdr_to_dovi: an ordinary SDR video's (dvvk_sdr_to_dovi; YBLOD's own).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "yblod_hdr10plus.h"
@@ -355,4 +356,87 @@ int yb_hdr10_to_dovi(const dvvk_hdr10_static *hdr10, void *out, size_t capacity,
         return -1;
     /* unknown primaries: BT.2020, the container's */
     return write_dovi(hdr10, NULL, l9_index(hdr10, 2), 0, out, capacity, out_size, NULL);
+}
+
+int yb_sdr_to_dovi(const dvvk_sdr_video *video, void *out, size_t capacity, size_t *out_size)
+{
+    if (!video || !out_size || (!out && capacity) || (uintptr_t)out % _Alignof(dovi_buffer) ||
+        (video->depth != 8 && video->depth != 10) || video->full_range > 1)
+        return -1;
+    for (unsigned i = 0; i < 5; i++)
+        if (video->reserved[i])
+            return -1;
+    double kr, kb;
+    switch (video->matrix) {
+    case DVVK_MATRIX_BT709: kr = 0.2126, kb = 0.0722; break;
+    case DVVK_MATRIX_BT601: kr = 0.299, kb = 0.114; break;
+    case DVVK_MATRIX_BT2020: kr = 0.2627, kb = 0.0593; break;
+    default: return -1;
+    }
+    const size_t align = _Alignof(dovi_buffer);
+    *out_size = (offsetof(dovi_buffer, ext) + align - 1) / align * align;
+    if (capacity < *out_size)
+        return -3;
+
+    dovi_buffer *b = out;
+    memset(b, 0, *out_size);
+    b->metadata.header_offset = offsetof(dovi_buffer, header);
+    b->metadata.mapping_offset = offsetof(dovi_buffer, mapping);
+    b->metadata.color_offset = offsetof(dovi_buffer, color);
+    b->metadata.ext_block_offset = offsetof(dovi_buffer, ext);
+    b->metadata.ext_block_size = sizeof(AVDOVIDmData);
+
+    /* a single layer at the samples' depth, its codes to 12 bits unchanged */
+    AVDOVIRpuDataHeader *h = &b->header;
+    h->rpu_type = 2;
+    h->rpu_format = 18;
+    h->vdr_rpu_profile = 1;
+    h->coef_log2_denom = 23;
+    h->vdr_rpu_normalized_idc = 1;
+    h->bl_bit_depth = (uint8_t)video->depth;
+    h->el_bit_depth = (uint8_t)video->depth;
+    h->vdr_bit_depth = 12;
+    h->disable_residual_flag = 1;
+    AVDOVIDataMapping *map = &b->mapping;
+    for (unsigned c = 0; c < 3; c++) {
+        AVDOVIReshapingCurve *curve = &map->curves[c];
+        curve->num_pivots = 2;
+        curve->pivots[0] = 0;
+        curve->pivots[1] = (uint16_t)((1u << video->depth) - 1);
+        curve->mapping_idc[0] = AV_DOVI_MAPPING_POLYNOMIAL;
+        curve->poly_order[0] = 1;
+        curve->poly_coef[0][1] = (int64_t)1 << 23;
+    }
+    map->nlq_method_idc = AV_DOVI_NLQ_NONE;
+    map->num_x_partitions = map->num_y_partitions = 1;
+
+    /* The signal is the 12-bit code / 4095. Limited range: Y' = (code - 256)
+     * / 3504, C' = (code - 2048) / 3584; full: (code - offset) / (4096 - the
+     * code of one sample step). An offset is a whole 12-bit code (plan.c);
+     * the planner's scaling of it (dv_map.c) moves neutral chroma by half a
+     * 12-bit code, a fifteenth of an 8-bit output code at most. */
+    const double ys = video->full_range ? 4095.0 / (4096 - (1u << (12 - video->depth))) : 4095.0 / 3504;
+    const double cs = video->full_range ? ys : 4095.0 / 3584;
+    const double kg = 1 - kr - kb;
+    const double m[9] = {
+        ys, 0, 2 * (1 - kr) * cs,
+        ys, -2 * kb * (1 - kb) / kg * cs, -2 * kr * (1 - kr) / kg * cs,
+        ys, 2 * (1 - kb) * cs, 0,
+    };
+    static const int lms[9] = {7222, 8771, 390, 2654, 12430, 1300, 0, 422, 15962};
+    AVDOVIColorMetadata *col = &b->color;
+    for (unsigned i = 0; i < 9; i++) {
+        col->ycc_to_rgb_matrix[i] = (AVRational){(int)lround(m[i] * 8192), 8192};
+        col->rgb_to_lms_matrix[i] = (AVRational){lms[i], 16384};
+    }
+    col->ycc_to_rgb_offset[0] = (AVRational){video->full_range ? 0 : 16777216, 1 << 28};
+    col->ycc_to_rgb_offset[1] = col->ycc_to_rgb_offset[2] = (AVRational){134217728, 1 << 28};
+    col->signal_eotf = 65535;
+    col->signal_bit_depth = 12;
+    col->signal_full_range_flag = 1;
+    /* BT.1886's reference display, which the conversion does not read */
+    col->source_min_pq = (uint16_t)pq_code(0.1);
+    col->source_max_pq = (uint16_t)pq_code(100);
+    col->source_diagonal = 42;
+    return 0;
 }

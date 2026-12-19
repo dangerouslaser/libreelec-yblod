@@ -38,6 +38,16 @@ pub struct Hdr10Static {
     pub reserved: u32,
 }
 
+/// include/dv_engine_vk.h dvvk_sdr_video.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SdrVideo {
+    pub matrix: u32,
+    pub full_range: u32,
+    pub depth: u32,
+    pub reserved: [u32; 5],
+}
+
 /// include/dv_engine_vk.h dvvk_hdr10plus_dovi_info.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -63,6 +73,7 @@ const _: () = {
     assert!(size_of::<Hdr10Static>() == 20);
     assert!(offset_of!(Hdr10Static, primaries) == 12);
     assert!(size_of::<DoviInfo>() == 36);
+    assert!(size_of::<SdrVideo>() == 32);
 };
 
 /// DVVK_HDR10PLUS_DOVI_BYTES.
@@ -96,6 +107,7 @@ extern "C" {
         info: *mut DoviInfo,
     ) -> i32;
     fn yb_hdr10_to_dovi(hdr10: *const Hdr10Static, out: *mut u8, capacity: usize, out_size: *mut usize) -> i32;
+    fn yb_sdr_to_dovi(video: *const SdrVideo, out: *mut u8, capacity: usize, out_size: *mut usize) -> i32;
 }
 
 /// CB1's HDR10+ scene (its analysis context's): application version 1's
@@ -181,10 +193,16 @@ pub unsafe fn static_to_dovi(hdr10: *const Hdr10Static, out: *mut u8, capacity: 
     yb_hdr10_to_dovi(hdr10, out, capacity, out_size)
 }
 
+/// # Safety
+/// The pointers as dvvk_sdr_to_dovi documents them.
+pub unsafe fn sdr_to_dovi(video: *const SdrVideo, out: *mut u8, capacity: usize, out_size: *mut usize) -> i32 {
+    yb_sdr_to_dovi(video, out, capacity, out_size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{Plan, PlanIn, PlanState, EL_ANNEXB, ROUTE_SINGLE};
+    use crate::plan::{Plan, PlanIn, PlanState, EL_ANNEXB, ROUTE_PIECEWISE, ROUTE_SINGLE};
 
     extern "C" {
         fn dvvk_test_hdr10plus_c(count: *mut u32) -> u32;
@@ -318,5 +336,56 @@ mod tests {
         assert!((f(1476) - 0.2).abs() < 1e-6 && (f(1480) - 0.1).abs() < 1e-6 && (f(1492) - 0.678).abs() < 1e-4);
         mode.mode = DVVK_OUTPUT_HDR10;
         assert!(!crate::map::mode_supported(&mode));
+    }
+
+    /// An SDR video: dvvk_sdr_to_dovi's metadata plans for 10-bit P010 (an
+    /// identity at 10 bits: the single route) and 8-bit NV12 sited left (the
+    /// piecewise route). Inputs outside the header's are refused.
+    #[test]
+    fn sdr_to_dovi_plans() {
+        let make = |video: &SdrVideo, capacity: usize| {
+            let mut out = vec![0u64; DOVI_BYTES / 8];
+            let mut n = 0usize;
+            let r = unsafe { sdr_to_dovi(video, out.as_mut_ptr() as *mut u8, capacity, &mut n) };
+            let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, n) }.to_vec();
+            (r, bytes)
+        };
+        let video = |matrix, full_range, depth| SdrVideo { matrix, full_range, depth, reserved: [0; 5] };
+        for bad in [video(0, 0, 8), video(4, 0, 8), video(1, 2, 8), video(1, 0, 9), SdrVideo { reserved: [0, 0, 1, 0, 0], ..video(1, 0, 8) }] {
+            assert_eq!(make(&bad, DOVI_BYTES).0, -1);
+        }
+        assert_eq!(make(&video(1, 0, 8), 64).0, -3);
+        for (depth, nv12, route) in [(10, 0, ROUTE_SINGLE), (8, 1, ROUTE_PIECEWISE)] {
+            for matrix in 1..=3 {
+                let (r, md) = make(&video(matrix, 0, depth), DOVI_BYTES);
+                assert_eq!(r, 0);
+                let input = PlanIn {
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                    dw: 0,
+                    dh: 0,
+                    chroma_top_left: 0,
+                    has_el: 0,
+                    nv12,
+                    el_scaler: EL_ANNEXB,
+                    fel: 1,
+                    packet_id: 0,
+                    refresh: 0,
+                    overlay: 0,
+                    overlay_visible_before: 0,
+                    pts: 0,
+                    rgb_to_lms: [0.0; 9],
+                    white_nits: 203.0,
+                    cb1_contract: 0,
+                    dm_options: 0,
+                };
+                let mut plan = Plan::boxed();
+                let mut state = PlanState::new().unwrap();
+                assert_eq!(plan.fill(&input, None, &mut state, &md), 0, "{depth}-bit, matrix {matrix}");
+                assert_eq!(plan.route, route);
+            }
+        }
     }
 }
