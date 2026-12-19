@@ -3,7 +3,8 @@ YBLOD 0.6.2 validation
 Build source: main at 903f912e99434944541b3d18d8616fa681169993 (tree b0c65de9), the merge of pull
 request 45 (kodi/engine-video at cd7099c9a0) on the merge of pull request 44
 (feat/engine-video-sources at 9be35cef8b, merge cb09424b21). The images were built from it
-(BUILD_ID 903f912e99434944541b3d18d8616fa681169993). Checked on 2026-12-19.
+(BUILD_ID 903f912e99434944541b3d18d8616fa681169993). Checked on 2026-12-19. The N150 run and
+Findings 2 to 6 were added the same day, after the release was published.
 
 Changes since 0.6.1 (fa235a747c), 4 commits and the two merges, 22 files:
 - yblod-engine-vk (pull request 44), additions to ABI 3, every new function an optional symbol:
@@ -88,8 +89,8 @@ Kodi patch
   DVBRIDGE::EngineVideo() is false, so the codec sets neither m_dvEngineSDR nor
   m_dvEngineHDR10, no picture gets PLAIN_SDR or PLAIN_HDR10, and the new comparisons in
   CDVPrivateVulkan (m_sourceSDR, m_outputSDR, m_outputHDR10Source, playbackHDR10Source) are
-  between values that stay false. This is a reading of the code; the hardware run that would
-  show it was not made (Limits).
+  between values that stay false. This is a reading of the code. In the N150 run below eight
+  titles played with the setting off through Kodi's renderer, with no "Engine video" line.
 
 Release image in a virtual machine
 The LG edition's .img.gz, its storage partition grown to 6 GB, in QEMU 11.1 with KVM on the build
@@ -119,6 +120,74 @@ not used. The machine has no Vulkan device the engine can use, and no hardware v
   decoded); the HDR10 clip logs "Engine video: this HDR10 video plays through Kodi's renderer:
   the engine's HDR10 to this TV is not available for this title". Settings put back afterwards.
 
+N150 run, after the release
+On the owner's N150 (Intel N150, GPU 8086:46d4, Mesa 26.3.2, Linux 7.4.0-rc7; an LG OLED behind
+a Denon AVR on HDMI), on 2026-12-19 after publication: KERNEL and SYSTEM from the LG edition's
+release .tar (md5 0f830c03, 4100d9b7) as bench profile y062lg with a new /storage;
+yblod-dv-prepare took 263 s. Driven with yblod/tools/bench (bench.py, checks.py) and JSON-RPC;
+skin Estuary, QMS off, films over NFS. Nobody looked at the television: what follows is from
+Kodi's log, the kernel's flip trace, fdinfo and the connector's properties. The machine was put
+back on its own 0.6.1 afterwards.
+- Boot: yblod-0.6.2-lg, BUILD_ID 903f912e99, the setting present and false, "SDR video metadata
+  available, HDR10 flags 0x3", a display with HDR static metadata and HLG.
+- Plain playback, one 60 s window a title after a warm-up pass: ms of GPU render time a
+  presented picture and presented fps, setting on and setting off.
+    title                                 on              off
+    SDR H.264 1080p 8-bit 23.976          17.59  23.98     6.39  23.96
+    SDR HEVC 2160p 8-bit 23.976           17.14  23.98     4.90  23.97
+    SDR HEVC 2160p 10-bit 23.976          15.71  23.97     5.72  23.98
+    SDR H.264 1080p 8-bit 50              14.88  50.01     6.00  50.00
+    SDR H.264 1920x804 8-bit 60           11.20  60.00     5.80  60.00
+    HDR10 HEVC 2160p 23.976               15.94  23.97     4.89  23.97
+    HDR10 HEVC 3840x2076 59.94            14.86  30.88     6.00  59.95
+    HDR10+ HEVC 2160p 23.976              15.46  23.97     5.61  23.99
+    Dolby Vision Profile 7 FEL (1917)     17.65  23.97     (0.6.1: 17.67)
+  With the setting on Kodi counted no dropped and no skipped picture and every flip gap was one
+  frame long, except in the 59.94 fps HDR10 film (Findings 2). The GPU clock averaged 816 to
+  960 MHz with the setting on and 300 to 577 MHz off; the package drew 4.2 to 4.6 W against 2.9
+  to 3.2 W at 23.976 fps, and 6.3 against 3.3 W at 50 fps.
+- OSD open (off in brackets): SDR 1080p 17.57 ms (9.07), SDR 2160p 20.98 (7.58), HDR10 24.27
+  with one late flip in 1443 (12.72), all at full rate; the 59.94 fps HDR10 film 21.44 at
+  29.56 fps (11.56 at 59.95). A text subtitle: SDR 16.70, HDR10 17.05, full rate. Paused: the
+  engine's GPU is 0.7 % (SDR) and 0.5 % (HDR10) busy; Kodi's renderer draws on at 24 fps, 15 %
+  busy. Start, Player.Open to uninterrupted pictures, median of three: SDR 0.94 s (off 0.52),
+  HDR10 1.20 s (off 1.12).
+- The log with the setting on: "Engine video: an SDR video through the SDR output (8-bit,
+  BT.709, limited range)" and "Vulkan engine output: SDR of an SDR video as it is (BT.709, full
+  range, rounded)" (10-bit and dithered for the 10-bit title); "Engine video, HDR10 as it is: an
+  HDR10 video ... mastering 0.0050..4000 cd/m2" and "DVBridge output: HDR10 through the tunnel".
+  The HDR10+ title goes out as HDR10 with its static metadata.
+- The connector, setting on against off. An SDR title leaves the same state either way:
+  Broadcast RGB Automatic, Colorspace Default, no HDR metadata, max bpc 12, link clock 370878
+  kHz at 23.976 Hz. An HDR10 title has the same HDR_OUTPUT_METADATA bytes either way (PQ,
+  P3-D65 primaries, 4000 and 0.005 cd/m2); through the engine it is the tunnel (dv=1, max bpc
+  8, Broadcast RGB Full, 296703 kHz), through Kodi's renderer Colorspace BT2020_RGB, max bpc 12,
+  370878 kHz. After each stop the menu's state was back.
+- checks.py on the SDR and the HDR10 title with the setting on: pause and frame steps pass on
+  both; OSD and subtitle (gui) pass on both, with no GUI scan in plain playback; seek passes on
+  the SDR titles and fails on the HDR10 one (Findings 4).
+- Kept on Kodi's renderer, each with its log line: a 1080i25 title ("its pictures are
+  interlaced", VAAPI bob) and an HLG clip ("the engine does not take HLG videos as they are").
+  Zoom set while an SDR title plays through the engine: "a zoom or view mode is set; this title
+  plays through Kodi's renderer from here", and playback goes on; the title's next start uses
+  the engine again.
+- HDR10+ videos set to Dolby Vision, setting on: the HDR10+ title plays as Dolby Vision Profile
+  8.1, as in 0.6.1.
+- Titles opened over each other without a stop (SDR, 1917, HDR10, SDR 50 fps, HDR10+, HDR10
+  59.94 fps, SDR): each got its output and its refresh rate; fast forward x2 and back to play;
+  the menu's signal after the stop. One error line: Findings 3.
+- Output mode Off, setting on: the SDR title still goes through the engine, as the notes say;
+  1917 plays as HDR10 through Kodi's renderer.
+- Kodi's HDR setting off, setting on: the SDR title plays through Kodi's renderer with no
+  "Engine video" line (Findings 1, now seen on hardware); the HDR10 title gets YBLOD's SDR
+  conversion as in 0.6.1.
+- Error lines in Kodi's log over the whole run: the four of Findings 3, the webOS pointer's
+  pictures not made yet (a new profile), and the test's own malformed requests. No i915 or DRM
+  error in the kernel log.
+- Verify output says nothing about these outputs: it reported all 8,294,400 pixels of every
+  checked frame different for the SDR title through the engine, and the same for an HDR10 title
+  shown by the SDR conversion 0.6.1 already had; no frame differed for 1917 through the tunnel.
+
 Findings
 1. The setting is ignored where the SDR conversion of HDR videos is active for the display.
    CDVDVideoCodecFFmpeg::Open() enters the new branch only when m_dvPlainPQ and m_dvPlainHLG are
@@ -130,20 +199,48 @@ Findings
    to Kodi's tone mapping, after which the branch is taken. On an HDR display with Kodi's HDR
    setting on and HLG in its EDID both are false and the branch is taken, by the code. Not fixed
    in this release; in the notes. The condition should apply to HDR videos only.
+2. 60p HDR10 plays at half rate on the N150 with the setting on. The 3840x2076 HDR10 film at
+   59.94 fps was presented at 30.88 fps (1751 of 1863 flip gaps two refreshes long; Kodi counted
+   122 dropped and 16 skipped pictures) at 14.86 ms of GPU a picture, the GPU 46 % busy; with
+   the OSD open 29.56 fps. With the setting off it holds 59.95 fps at 6.00 ms. The 1920x804 SDR
+   title at 60 fps held 60 fps at 11.20 ms (67 % busy); no 3840-wide 60 fps SDR title was
+   measured. In the notes since.
+3. An HDR10 title opened over a playing SDR title with another refresh rate logs an error. The
+   HDR10 output begins in the old mode, is closed after one picture, begins again after the
+   mode change, and its first commit fails: "DVBridge output: stage=atomic-test errno=22", then
+   "DVBridge output recovered" 0.37 to 0.39 s later with the HDR10 metadata committed. Four of
+   four times (the HDR10 and the HDR10+ title over the 50 fps SDR title). Not with 1917 opened
+   over the same SDR title, not from the menu, not with the HDR10 title over 1917 (same rate),
+   and not with the 59.94 fps HDR10 film over the 23.976 fps HDR10+ title, each tried once. An
+   SDR title opened over another rate also begins twice, with no error. In the notes since.
+4. After a seek in the HDR10 title, 14 to 19 of about 200 flips in the next 8 s come one
+   refresh late with the setting on (all eight seeks of checks.py's seek check); none with the
+   setting off and none in the SDR titles (1080p and 2160p). 1917 does the same on this image
+   (15 to 22).
+5. With hardware decoding off (videoplayer.usevaapi false) and the setting on, the log says
+   "Engine video: an SDR video through the SDR output" or "Engine video, HDR10 as it is", and
+   Kodi's renderer shows the video: no engine start, Kodi's own signal. The line is wrong; the
+   playback is what the notes say.
+6. With the GPU timing log on, the HDR10 title through the engine reads 30.4 ms of GPU a
+   picture ("pack 30.4") and flips late: 17 of 426 in plain playback, 145 of 429 with the OSD
+   open. Without it fdinfo gives 15.94 ms and no late flip. The SDR title reads 18.1 ms with
+   it and 17.6 without.
 
 Limits
-- No hardware run. The image was not installed on any machine: nothing here ran on Intel, AMD or
-  NVIDIA graphics, on a television, with a hardware decoder or with the engine started from
-  Kodi. With the setting off this release relies on the file comparison with 0.6.1, the reading
-  of kodi-9970 above and the virtual machine.
-- The new setting has never shown a picture through the engine in YBLOD's Kodi. Pull request 45
-  records the same Kodi code in a development Kodi with its own presentation thread on an AMD
-  Ryzen with Vega 8 graphics at 3840x2160: an HDR10 film at 5.1 ms of GPU a picture and an SDR
-  1080p film at 7.2 ms, the connector's HDR metadata matching the source. Those figures do not
-  carry over to YBLOD's Kodi.
+- One hardware run, on one machine, made after publication (the N150 run above), and nobody
+  looked at the picture there. Nothing ran on another Intel chip, on AMD or NVIDIA graphics in
+  YBLOD, or on an SDR display. The standard edition's image was not started on hardware; its
+  kodi.bin and engine library are the LG edition's. One window a title, so a difference under
+  3 % between two figures is nothing.
+- Pull request 45 records the same Kodi code in a development Kodi with its own presentation
+  thread on an AMD Ryzen with Vega 8 graphics at 3840x2160: an HDR10 film at 5.1 ms of GPU a
+  picture and an SDR 1080p film at 7.2 ms, the connector's HDR metadata matching the source.
+  Those figures do not carry over to YBLOD's Kodi.
 - The virtual machine was started from the release's KERNEL, not through the image's boot
-  loader, which this check did not run.
+  loader, which this check did not run. The N150 started KERNEL and SYSTEM through the boot
+  loader it already had.
 - The engine tests ran on the harness's build of the source, not on the image's library.
 - With Output mode set to Off the setting still sends SDR and HDR10 videos to the engine (pull
-  request 45, not changed).
+  request 45, not changed). Pull request 46 (kodi-9971), merged after the release, changes it;
+  it is not in these images.
 - All of 0.6.1's limits apply to what 0.6.2 takes from it unchanged.
