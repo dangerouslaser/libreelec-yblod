@@ -64,6 +64,8 @@
  *                        (the dumps: the tunnel's 12-bit 4:2:2 layout)
  *     --target           hdr10: HDR10 Rendering Reference for the display
  *                        below (DVVK_HDR10_TARGET)
+ *     --hdr10-source     hdr10: untone-mapped, signalled with the source's
+ *                        static metadata (DVVK_HDR10_SOURCE)
  *     --peak NITS        lldv, --target: the display's peak (default 1000);
  *                        its black is --black (default 0)
  *     --gamut G          lldv, --target: 709, p3 or 2020 (default: the mode's,
@@ -397,6 +399,8 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--target"))
             target = 1;
+        else if (!strcmp(argv[i], "--hdr10-source"))
+            target = 2;
         else if (!strcmp(argv[i], "--peak") && i + 1 < argc)
             peak = atof(argv[++i]);
         else if (!strcmp(argv[i], "--gamut") && i + 1 < argc) {
@@ -488,7 +492,9 @@ int main(int argc, char **argv)
             om.min_nits = (float)black;
             om.reserved[DVVK_SDR_GAMMA_WORD] = sdr_gamma;
         }
-        if (output == DVVK_OUTPUT_LLDV || (output == DVVK_OUTPUT_HDR10 && target)) {
+        if (output == DVVK_OUTPUT_HDR10 && target == 2)
+            om.flags = DVVK_HDR10_SOURCE;
+        else if (output == DVVK_OUTPUT_LLDV || (output == DVVK_OUTPUT_HDR10 && target)) {
             om.flags = output == DVVK_OUTPUT_LLDV ? (bits10 ? DVVK_LLDV_10BIT : 0) : DVVK_HDR10_TARGET;
             om.peak_nits = (float)peak;
             om.min_nits = (float)black;

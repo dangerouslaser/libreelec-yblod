@@ -327,6 +327,14 @@ CroqueMr's CB1 maps Dolby Vision to a stated display with one recipe, his
 | Player-led Dolby Vision (CB1's "LLDV Reference - Native") | `{DVVK_OUTPUT_LLDV, 0 or DVVK_LLDV_10BIT, the TV's peak, its black, {gamut}}`, the TV's primaries with `dvvk_set_display_primaries` (first) | The Dolby VSIF with the low-latency bit, AVI YCbCr 4:2:2 BT.2020 limited range, **no** HDR static metadata InfoFrame: this tree's kernel does that for the 12-bit 4:2:2 carrier when `DVBRIDGE_TUNNEL_FORMAT` is "lldv". The TV shows the picture without mapping it again. |
 | HDR10 Rendering Reference (CB1's "LLDV Reference - HDR10 Output") | `{DVVK_OUTPUT_HDR10, DVVK_HDR10_TARGET, peak 50..10000, black 0..0.5, {DVVK_GAMUT_*}}` (CB1's black presets: OLED 0, LCD 0.005, projector 0.05; gamut P3-D65 by default) | As Convert to HDR10, with `dvvk_output_signal`'s static metadata: the virtual target's primaries, max and min luminance, MaxCLL and MaxFALL 0. |
 
+Outside CB1's recipe, `{DVVK_OUTPUT_HDR10, DVVK_HDR10_SOURCE, 0, 0}` (where
+`dvvk_hdr10_flags` has it) sends the reconstruction without tone mapping,
+the picture of Convert to HDR10+, in the HDR10 carrier with the source's own
+static metadata (`dvvk_output_signal`: L6's mastering maximum and minimum,
+MaxCLL and MaxFALL, L9's primaries) and no HDR10+ InfoFrame: the TV maps it.
+For a plain HDR10 video with `dvvk_hdr10_to_dovi`'s metadata that is the
+video as it was mastered, made by the engine rather than Kodi's renderer.
+
 `dvvk_lldv_display_from_vsvdb` gives the LLDV target from the TV's Dolby
 Vision VSVDB (version 1 or 2; CB1's Kodi parser): the peak and black go in
 `dvvk_output_mode`, the primaries (fitted inside BT.2020) and version in

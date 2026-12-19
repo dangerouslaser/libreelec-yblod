@@ -13,6 +13,11 @@ pub const DVVK_OUTPUT_LLDV: u32 = 4;
 /// dvvk_output_mode.flags of the display-targeted outputs: DVVK_HDR10_TARGET
 /// (HDR10), DVVK_LLDV_10BIT (LLDV); dvvk_target_flags.
 pub const TARGET_FLAGS: u32 = 1;
+/// DVVK_HDR10_SOURCE: HDR10 untone-mapped, with the source's static metadata.
+pub const HDR10_SOURCE: u32 = 2;
+/// dvvk_output_mode.flags an HDR10 output takes: DVVK_HDR10_TARGET,
+/// DVVK_HDR10_SOURCE (not both); dvvk_hdr10_flags.
+pub const HDR10_FLAGS: u32 = 1 | HDR10_SOURCE;
 /// dvvk_output_mode.flags an SDR output takes (DVVK_SDR_*: gamma 2.2,
 /// limited range, no dither, an HLG source; CB1's targets: a pure power,
 /// the black as given, BT.2020).
@@ -181,6 +186,7 @@ pub fn mode_supported(mode: &OutputMode) -> bool {
 /// dv_map.c; the black's bound depends on the VSVDB's version).
 pub fn mode_supported_with(mode: &OutputMode, display: &DisplayPrimaries) -> bool {
     match mode.mode {
+        DVVK_OUTPUT_HDR10 if mode.flags == HDR10_SOURCE => mode.peak_nits == 0.0 && mode.min_nits == 0.0,
         DVVK_OUTPUT_HDR10 | DVVK_OUTPUT_LLDV if mode.mode == DVVK_OUTPUT_LLDV || mode.flags != 0 => {
             unsafe { dvvk_map_target_valid(mode, display) == 1 }
         }
@@ -454,6 +460,11 @@ mod tests {
             (target(h, 1, f32::NAN, 0.0, 0), none, false),
             (target(h, 1, 1000.0, 0.0, 4), none, false),
             (target(h, 3, 1000.0, 0.0, 0), none, false),
+            // the source's own signal: no display
+            (target(h, 2, 0.0, 0.0, 0), none, true),
+            (target(h, 2, 1000.0, 0.0, 0), none, false),
+            (target(h, 2, 0.0, 0.005, 0), none, false),
+            (target(h, 6, 0.0, 0.0, 0), none, false),
             (OutputMode { reserved: [0, 0, 1, 0], ..target(h, 1, 1000.0, 0.0, 0) }, none, false),
             // LLDV: without primaries the black up to 0.5, a version 1 block 1, version 2 1.029
             (target(l, 0, 600.0, 0.0, 0), none, true),
@@ -504,6 +515,15 @@ mod tests {
         assert_eq!(s.primaries, [[34000, 16000], [13250, 34500], [7500, 3000]]);
         let rec709 = plan(target(DVVK_OUTPUT_HDR10, 1, 100.0, 0.05, 1), &none);
         assert_eq!(rec709.signal.primaries, [[32000, 16500], [15000, 30000], [7500, 3000]]);
+        // the source's own: the same picture as HDR10+'s, untone-mapped
+        let source = plan(target(DVVK_OUTPUT_HDR10, HDR10_SOURCE, 0.0, 0.0, 0), &none);
+        let hdr10plus = plan(target(DVVK_OUTPUT_HDR10PLUS, 0, 0.0, 0.0, 0), &none);
+        assert!(!source.expert() && source.flags() & 1 == 0);
+        assert_eq!(source.key, hdr10plus.key);
+        assert_eq!((source.signal.mode, source.signal.eotf, source.signal.primaries), (1, 2, plain.signal.primaries));
+        let (s, p) = (source.signal, plain.signal);
+        assert_eq!((s.max_luminance, s.min_luminance, s.max_cll, s.max_fall), (1000, 50, 900, 200));
+        assert_eq!((p.max_luminance, p.min_luminance, p.max_cll, p.max_fall), (1000, 0, 0, 0));
     }
 
     /// dvvk_lldv_display_from_vsvdb through the Rust export: a version 2

@@ -498,7 +498,8 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
     if (!mode || !metadata || !out || metadata_size < sizeof(AVDOVIMetadata) ||
         (uintptr_t)metadata % _Alignof(AVDOVIMetadata))
         return -1;
-    if (mode->mode == DVVK_OUTPUT_LLDV || (mode->mode == DVVK_OUTPUT_HDR10 && mode->flags))
+    const int source = mode->mode == DVVK_OUTPUT_HDR10 && mode->flags == DVVK_HDR10_SOURCE;
+    if (mode->mode == DVVK_OUTPUT_LLDV || (mode->mode == DVVK_OUTPUT_HDR10 && mode->flags && !source))
         return expert_plan(mode, display, metadata, metadata_size, out);
     const int sdr = mode->mode == DVVK_OUTPUT_SDR;
     if (mode->mode != DVVK_OUTPUT_HDR10 && mode->mode != DVVK_OUTPUT_HDR10PLUS && !sdr)
@@ -512,13 +513,14 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
 
     /* dvbridge_hdr10_target: the output's peak is L6's mastering maximum, else
      * the source's maximum (source_max_pq). */
-    float peak = l6 && l6->l6.max_luminance > 0 && l6->l6.max_luminance <= 10000 ? l6->l6.max_luminance : 0;
+    const int l6_peak = l6 && l6->l6.max_luminance > 0 && l6->l6.max_luminance <= 10000;
+    float peak = l6_peak ? l6->l6.max_luminance : 0;
     if (!peak && colour->source_max_pq > 0 && colour->source_max_pq <= 4095)
         peak = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, colour->source_max_pq / 4095.0f);
     if (!isfinite(peak) || peak < 1 || peak > 10000)
         return -2;
     float white = 0, black = 0, gamma = 0;
-    if (sdr ? !sdr_display(mode, &white, &black, &gamma) : mode->peak_nits > 0)
+    if (sdr ? !sdr_display(mode, &white, &black, &gamma) : mode->peak_nits > 0 || (source && mode->min_nits != 0))
         return -1;   /* HDR10 for a target display: not yet */
 
     /* pl_map_avdovi_metadata, then render_picture's Basic branch */
@@ -649,9 +651,9 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
     rows(g->lms2ipt, &pl_ipt_lms2ipt);
     rows(g->ipt2lms, &pl_ipt_ipt2lms);
     g->lut_n = 65;
-    /* HDR10+ (CB1's DV -> HDR10+): the reconstruction in BT.2020 PQ without
-     * tone mapping; the receiver applies the HDR10+ curve once. */
-    if (mode->mode != DVVK_OUTPUT_HDR10PLUS && !pl_tone_map_params_noop(&tone)) {
+    /* HDR10+ (CB1's DV -> HDR10+), and HDR10 with DVVK_HDR10_SOURCE: the
+     * reconstruction in BT.2020 PQ without tone mapping; the receiver maps. */
+    if (mode->mode != DVVK_OUTPUT_HDR10PLUS && !source && !pl_tone_map_params_noop(&tone)) {
         g->flags |= DVVK_MAP_TONE;
         if (meta == PL_HDR_METADATA_CIE_Y)
             g->flags |= DVVK_MAP_L1;
@@ -765,6 +767,17 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
     s->max_luminance = (uint16_t)ceilf(peak);
     /* CB1 (Kodi's HDR10 signal): min 0 */
     /* CB1: source MaxCLL/MaxFALL don't measure the converted output: 0 (unknown). */
+    if (source) {
+        /* the output is the source: its own mastering display and light levels */
+        const float min_nits = l6 ? l6->l6.min_luminance / 10000.0f
+                                       : pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, colour->source_min_pq / 4095.0f);
+        if (isfinite(min_nits) && min_nits > 0 && min_nits < peak)
+            s->min_luminance = (uint16_t)lroundf(fminf(min_nits * 10000.0f, 65535.0f));
+        if (l6) {
+            s->max_cll = l6->l6.max_cll;
+            s->max_fall = l6->l6.max_fall;
+        }
+    }
     return 0;
 }
 

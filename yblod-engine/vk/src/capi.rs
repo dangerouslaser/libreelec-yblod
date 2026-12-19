@@ -359,6 +359,13 @@ pub extern "C" fn dvvk_target_flags() -> u32 {
     crate::map::TARGET_FLAGS
 }
 
+/// dvvk_hdr10_flags (optional symbol): the DVVK_OUTPUT_HDR10 flags this
+/// library takes (DVVK_HDR10_TARGET, DVVK_HDR10_SOURCE).
+#[no_mangle]
+pub extern "C" fn dvvk_hdr10_flags() -> u32 {
+    crate::map::HDR10_FLAGS
+}
+
 /// dvvk_lldv_display_from_vsvdb (optional symbol): a display's LLDV target
 /// from its Dolby Vision VSVDB (CB1's Kodi parser, yblod/lldv_vsvdb.c).
 ///

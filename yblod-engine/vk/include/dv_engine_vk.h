@@ -271,6 +271,20 @@ enum { DVVK_GAMUT_DEFAULT = 0, DVVK_GAMUT_BT709 = 1, DVVK_GAMUT_P3D65 = 2, DVVK_
  * DVVK_LLDV_10BIT with DVVK_OUTPUT_LLDV); an optional symbol, no engine
  * needed. */
 uint32_t dvvk_target_flags(void);
+/* DVVK_OUTPUT_HDR10 with DVVK_HDR10_SOURCE (dvvk_hdr10_flags says whether
+ * the library has it): the source as it was mastered, for a display that
+ * maps HDR10 itself. The picture is DVVK_OUTPUT_HDR10PLUS's (the
+ * reconstruction in BT.2020 PQ without tone mapping, no statistics) in the
+ * same carrier, and dvvk_output_signal the source's own static metadata:
+ * L6's mastering maximum and minimum (without L6 source_max_pq's and
+ * source_min_pq's), MaxCLL and MaxFALL, L9's primaries. A plain HDR10 video
+ * (dvvk_hdr10_to_dovi's metadata) passes through as HDR10. Not with
+ * DVVK_HDR10_TARGET; peak_nits, min_nits 0. */
+enum { DVVK_HDR10_SOURCE = 2u };
+/* The DVVK_OUTPUT_HDR10 flags this library takes (an optional symbol; no
+ * engine needed): a library without it takes DVVK_HDR10_TARGET where
+ * dvvk_target_flags has it, and no DVVK_HDR10_SOURCE. */
+uint32_t dvvk_hdr10_flags(void);
 /* An LLDV display's own primaries (an optional symbol): those its Dolby
  * Vision VSVDB codes, fitted inside BT.2020 as CB1 fits them
  * (dvvk_lldv_display_from_vsvdb's primaries), white D65. edid_version: the
@@ -333,7 +347,8 @@ uint32_t dvvk_output_modes(void);
  * display's primaries (BT.709, or BT.2020 with DVVK_SDR_BT2020), white and
  * black, no InfoFrame to send. mode DVVK_OUTPUT_LLDV: eotf 2, the display's
  * primaries and luminance, reserved[DVVK_SIGNAL_BITS_WORD] the carrier's
- * useful bits; no InfoFrame to send (Dolby's low-latency VSIF instead). */
+ * useful bits; no InfoFrame to send (Dolby's low-latency VSIF instead).
+ * mode DVVK_OUTPUT_HDR10 with DVVK_HDR10_SOURCE: the source's own. */
 typedef struct {
     uint32_t mode;
     uint32_t eotf;                /* 2: SMPTE ST 2084 (PQ); 0: SDR */

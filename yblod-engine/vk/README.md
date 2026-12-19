@@ -379,9 +379,18 @@ Accuracy and cost:
   code (info: max estimated); one without light there either gets the
   video's static metadata (`dvvk_hdr10_to_dovi`'s: no L1). Several windows
   are still -2.
+- *HDR10 with the source's own signal* (`DVVK_OUTPUT_HDR10 |
+  DVVK_HDR10_SOURCE`, a new flag value and the optional `dvvk_hdr10_flags`):
+  the reconstruction in BT.2020 PQ without tone mapping, as HDR10+'s (the
+  same map, so the same bytes) but with no statistics pass, in the HDR10
+  carrier; `dvvk_output_signal` the source's static metadata: L6's
+  mastering maximum and minimum, MaxCLL and MaxFALL, L9's primaries. A
+  plain HDR10 video with `dvvk_hdr10_to_dovi`'s metadata so reaches an
+  HDR10 display through the engine as it was mastered; the display maps
+  it. `dvvk-bench --output hdr10 --hdr10-source`.
 
 Test tools (`tools/`, not in the image): `dvvk-bench` (the engine alone,
-headless; `--flip` for Kodi's GUI framebuffer, `--el-scaler`, `--output hdr10|hdr10plus|sdr`,
+headless; `--flip` for Kodi's GUI framebuffer, `--el-scaler`, `--output hdr10|hdr10plus|sdr`, `--hdr10-source`,
 `--canvas W,H`, `--source hdr10|hlg`; SDR's `--white`, `--black`, `--gamma22`,
 `--gamma G`, `--exact-black NITS`, `--bt2020`, `--limited`; `--scaler`) with `golden.sh` and
 `golden.sha256` (the byte-for-byte oracle; runs in the image's root, busybox
