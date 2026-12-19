@@ -1,0 +1,21 @@
+YBLOD 0.6.2 adds one setting, off by default: SDR and HDR10 videos through the engine. With it on, the Vulkan engine that shows Dolby Vision also shows most SDR, HDR10 and HDR10+ videos, which Kodi's own renderer shows today. With it off, playback is as in 0.6.1, and the engine's Dolby Vision, HDR10, HDR10+ and SDR outputs are byte-identical to 0.6.1 on the reference clips. The setting is experimental: it has not yet shown a video on any machine running YBLOD (see Known issues). Everything else is 0.6.1: the same LibreELEC base, kernel, Mesa and add-ons.
+
+SDR and HDR10 videos through the engine (new, off by default)
+- Settings > Player > Dolby Vision > SDR and HDR10 videos through the engine (new), from the Standard settings level. It applies to the next video.
+- SDR videos are shown as they are: no tone curve and no colour conversion, 8-bit videos as whole codes and 10-bit ones dithered.
+- HDR10 and HDR10+ videos are sent as HDR10 with the film's own static metadata (mastering brightness, MaxCLL, MaxFALL, primaries) and without tone mapping, where the TV takes the Convert to HDR10 output: an HDR TV with Kodi's HDR setting on, at 3840x2160. HDR10+ metadata is not sent, as with Kodi's renderer.
+- A video stays on Kodi's renderer, with a line in the log saying why, when it is HLG; interlaced (most live TV), rotated, 3D or software-decoded; SD or DVD material with BT.601 primaries, 8-bit with top-left chroma, or wider than 3840; HDR10 on a 1080p TV, in a 4096-wide mode, or behind an LSPCON or DP-to-HDMI converter; or played with a zoom or view mode, pixel ratio, vertical shift, non-linear stretch, brightness or contrast change, rotation, or a scaling method other than bilinear. Changing one of these while the engine shows the video restarts it where it is on Kodi's renderer.
+- Dolby Vision films, HDR10+ videos played as Dolby Vision and HDR videos on an SDR display play as before, whatever the setting.
+- What it gives today: one renderer for these videos, with the engine's chroma placement, range handling and dithering. What it does not give: the picture is still shown at Kodi's own frame flip, as Dolby Vision is, so a busy menu can still cost frames.
+- It costs GPU time. The engine does 3 to 4 times the work of Kodi's renderer for a picture: in the test harness on Intel UHD 770, about 8 to 9 ms for a 4K HDR10 picture and 8 to 11 ms for a 1080p SDR picture shown at 4K. That fits 24p. 60p SDR at a 4K output is tight on that GPU and has not been measured on N100 or N150 chips.
+
+Known issues
+- The new setting has not shown a video on a machine running YBLOD, and has never run on Intel graphics. What was checked: the engine's two new outputs in software (every SDR sample within one code of a double-precision reference); the same Kodi code in a development Kodi on an AMD Ryzen with Vega 8 graphics, which played an HDR10 film and a 1080p SDR film at 3840x2160; and this release's image in a virtual machine, where Kodi starts, the setting is there and off, and videos play with it off and on. The virtual machine has no GPU the engine can use, so there every video went through Kodi's renderer. If a picture is wrong with the setting on, turn it off and please report it with the log.
+- The setting does nothing, and logs nothing, on a display where HDR videos get YBLOD's SDR conversion: an SDR display, an HDR display with Kodi's HDR setting off, or an HDR display without HLG. Found in this release's checks and not fixed. On such a display SDR videos reach the engine only with HDR videos on an SDR display set to Kodi's tone mapping.
+- With Output mode set to Off, the setting still sends SDR and HDR10 videos to the engine.
+- All 0.6.1 known issues still apply.
+
+Install
+Update from your edition's channel (yblod-13.0 or yblod-lg-13.0), or put the .tar of your edition in /storage/.update/; the .img.gz is for a fresh installation. Settings are kept. See the attached validation report and SHA256SUMS.
+
+All 0.2.2 notes and known limitations still apply: https://github.com/dangerouslaser/libreelec-yblod/releases/tag/yblod-0.2.2

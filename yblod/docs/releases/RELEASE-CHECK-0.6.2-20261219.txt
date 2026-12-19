@@ -1,0 +1,149 @@
+YBLOD 0.6.2 validation
+
+Build source: main at 903f912e99434944541b3d18d8616fa681169993 (tree b0c65de9), the merge of pull
+request 45 (kodi/engine-video at cd7099c9a0) on the merge of pull request 44
+(feat/engine-video-sources at 9be35cef8b, merge cb09424b21). The images were built from it
+(BUILD_ID 903f912e99434944541b3d18d8616fa681169993). Checked on 2026-12-19.
+
+Changes since 0.6.1 (fa235a747c), 4 commits and the two merges, 22 files:
+- yblod-engine-vk (pull request 44), additions to ABI 3, every new function an optional symbol:
+  - DVVK_HDR10_SOURCE, a flag of the HDR10 output: the reconstruction in BT.2020 PQ without tone
+    mapping, with dvvk_output_signal returning the source's own static metadata; dvvk_hdr10_flags
+    says whether a library has it.
+  - dvvk_sdr_to_dovi: metadata for an 8- or 10-bit 4:2:0 SDR video (identity composer, BT.709,
+    BT.601 or BT.2020 matrix, limited or full range).
+  - DVVK_SDR_VIDEO, a flag of the SDR output: such a video shown with no curve and no gamut
+    mapping, its pixels computed from the matrix instead of the 3D LUT.
+- Kodi (pull request 45): kodi-9970, the setting Settings > Player > Dolby Vision > SDR and HDR10
+  videos through the engine (dvbridge.enginevideo, off by default, strings 45189 and 45190), which
+  asks the engine for the two outputs above. KODI_ENGINE_VIDEO=1 in Kodi's environment turns the
+  same path on.
+- Documents: OUTPUT-MODES.md, vk/README.md, KODI-PATCHES.md, CHANGES.md, integration/README.md.
+- No recipe, no kernel, Mesa or FFmpeg patch, no add-on and nothing in native-dv.env changed.
+
+Images
+Built on the build host in the noble build container (yblod/tools/build.sh, DEVICE=Generic,
+6 jobs), in the tree that built 0.6.1: standard 10:47:50-10:59:44, LG 10:59:44-11:00:38, no
+failure. The tree had no tracked changes and link-patches.sh printed "patch links OK".
+- Rebuilt: kodi (host and target, unpacked again) and yblod-engine-vk; every other package from
+  its stamp. The LG pass built no package.
+- Patches: Kodi's 52 (LibreELEC's 19, YBLOD's 33) applied with no fuzz. kodi-9970 applied to its
+  16 files with no fuzz and no offset; line offsets in others as before.
+- SYSTEM compared with 0.6.1 file by file (standard 11529 files and 3805 links and directories,
+  LG 11648 and 3822, the same counts in both versions; no file added or removed, links and
+  directories identical). What differs, in both editions:
+  - usr/lib/kodi/kodi.bin (18498817 -> 44829fba, 35,221,672 -> 35,229,928 bytes)
+  - usr/lib/libdv_engine_vk.so.1 (9d650bbc -> 9f07b9d9, 2,470,608 -> 2,523,856 bytes); it
+    exports dvvk_sdr_to_dovi, dvvk_hdr10_flags and dvvk_sdr_flags
+  - Kodi's settings.xml (the one new setting, default false) and strings.po (45189, 45190)
+  - etc/issue, etc/os-release, etc/release (the version and BUILD_ID) and defs.pyc (its header's
+    source time, as in every build)
+  - LG only: one line's position in Kodi's addon-manifest.xml
+  - usr/cache/shadow could not be read (mode 000; its salt is new in every build).
+  KERNEL is byte-identical to 0.6.1's (e31e2a1a). native-dv.env is identical to
+  yblod-engine/integration/runtime.env and to 0.6.1's. libgallium-26.3.2.so is 0.6.1's (12fad482).
+- The two editions have the same kodi.bin, engine library and dvvk-prepare; they differ in the
+  version files, the manifest and the LG edition's add-ons (repository.dangerouslaser,
+  service.webostv); same KERNEL.
+
+Assets (SHA256)
+  LibreELEC-Generic.x86_64-13.0-yblod-0.6.2.tar
+    5bf304fbefd8a02295eb8b98524f0bb5a76d9ddbf92630c8b973983447faf404
+  LibreELEC-Generic.x86_64-13.0-yblod-0.6.2.img.gz
+    a4ede1b4a154c1ff87e50edce4eb4670f7723a5bb865fb92ccdd26f0f61e35f1
+  LibreELEC-Generic.x86_64-13.0-yblod-0.6.2-lg.tar
+    ffe0daf7337e6cbb7325d4c179ab93c866d3c7b628c3e90ffc8a7161531b2dba
+  LibreELEC-Generic.x86_64-13.0-yblod-0.6.2-lg.img.gz
+    9c81783c19cd8808d6dd4d4e16025a9a0b5a57d542ce54fcfdfd355400ab9ae5
+  yblod-0.6.2-playback-sources.tar.gz
+    ca85611311ffc329199b8c3a55e5f60b368216a4a4eacb0e2b4f33aed1fd4aea
+  KERNEL e31e2a1ab3ffd0ea870cdfe1cdd017273e63ec603a0a9dbed2df71871a0fed6a (both editions)
+  SYSTEM 1f7f2b9044fa9c3e1c658ed37388f33f73edb7e2641e970b7cdd1619f667b386 (standard)
+  SYSTEM d4889d88d8fbf486e28821889233ace41aa30ddb646e66a54a477fc75e9e4da9 (LG)
+
+Engine
+The harness's build of yblod-engine at 903f912e99 (vk.sh on the build host, UHD 770, Mesa
+26.2.6; not the image's library):
+- cargo test: 51 of 51 (0.6.1: 50; the new one is sdr_to_dovi_plans), and the three CB1 HDR10+
+  C tests.
+- golden: 102 hashes identical, the 18 FLIP_Y twins identical: the Dolby Vision, HDR10+ and
+  overlay outputs are 0.6.1's.
+- sdr, strict: 92 pictures, every sample within 1 code of the CPU map, lowest equal share
+  95.7509 % (hlg.11), hashes identical (92): the SDR output of Dolby Vision, HDR10 and HLG
+  sources is 0.6.1's.
+- hdr10: the 15 dumps identical to 0.5.1's.
+- cpu: test-mel, 12 SDR ramps, the dither table, output identical to the 0.5.1 baseline.
+- The new SDR-video pictures (sdr-check.sh with SDR_VIDEO8 and SDR_VIDEO10 from
+  sdr-video-clips.sh, an 8-bit H.264 and a 10-bit HEVC testsrc2 clip; a separate run, 94
+  pictures with the three Dolby Vision clips): 10 pictures, every sample within 1 code of the CPU
+  map, at least 99.9922 % of a channel's samples equal (sdr8-lim-static), FLIP_Y twins
+  identical. No recorded hashes for these pictures yet.
+- From pull request 44's record, not repeated here: HDR10 with the source's signal on 28 Years
+  Later's base layer equals the HDR10+ output's dump byte for byte, and 99.9999 % of the
+  in-gamut pixels' luma is within one 12-bit code of the decoded picture; an SDR 1080p picture
+  at 3840x2160 costs 11.2 ms through the matrix against 19.0 ms through the LUT on the UHD 770.
+
+Kodi patch
+- kodi-9970 read against the series: with the setting off and KODI_ENGINE_VIDEO unset,
+  DVBRIDGE::EngineVideo() is false, so the codec sets neither m_dvEngineSDR nor
+  m_dvEngineHDR10, no picture gets PLAIN_SDR or PLAIN_HDR10, and the new comparisons in
+  CDVPrivateVulkan (m_sourceSDR, m_outputSDR, m_outputHDR10Source, playbackHDR10Source) are
+  between values that stay false. This is a reading of the code; the hardware run that would
+  show it was not made (Limits).
+
+Release image in a virtual machine
+The LG edition's .img.gz, its storage partition grown to 6 GB, in QEMU 11.1 with KVM on the build
+host: 4 CPUs, 3 GB, virtio-gpu with virgl on the host's UHD 770, 1920x1080. The release's KERNEL
+was started directly so that "ssh" could be on its command line; the image's own boot loader was
+not used. The machine has no Vulkan device the engine can use, and no hardware video decoder.
+- Boot: yblod-0.6.2-lg, BUILD_ID 903f912e99, Linux 7.4.0-rc7, the storage partition resized,
+  kodi.service active, no failed unit. yblod-dv-prepare: "the Vulkan engine did not start
+  (status 1); Kodi builds its pipelines on first use", as expected there.
+- Kodi 22.0 RC2 (3a61251b) starts with Estuary YBLOD. Its start-up errors are the first-run ones
+  (no guisettings.xml yet, the webOS pointer's pictures not made yet, the audio sink).
+- The setting over JSON-RPC: dvbridge.enginevideo, label "SDR and HDR10 videos through the
+  engine (new)", boolean, default false, value false, level standard.
+- Kodi finds the new functions in the image's library: "Vulkan engine
+  /usr/lib/libdv_engine_vk.so.1: HDR10+ to Dolby Vision available, HDR10 and HLG metadata
+  available, SDR video metadata available, HDR10 flags 0x3".
+- Two clips made with FFmpeg (testsrc2, 1920x1080, 24p, 40 s): H.264 8-bit BT.709, and HEVC
+  Main10 with BT.2020 PQ and HDR10 static metadata. Each played for 17 s with the setting off,
+  then on: the position advanced 5 s in 5 s each time, software decoding (ff-h264, ff-hevc),
+  Kodi's renderer, Kodi's process the same throughout, no new error line against the setting
+  off (the HDR10 clip logs "failed to choose EGL config for 10-bit" both ways: virgl).
+- With the setting on and every other setting at its default, neither clip logged an "Engine
+  video" line: see Findings 1.
+- With the setting on and HDR videos on an SDR display set to Kodi's tone mapping: the SDR clip
+  logs "Engine video: an SDR video through the SDR output (8-bit, BT.709, limited range)", so the
+  image's dvvk_sdr_to_dovi made its metadata, and plays through Kodi's renderer (software
+  decoded); the HDR10 clip logs "Engine video: this HDR10 video plays through Kodi's renderer:
+  the engine's HDR10 to this TV is not available for this title". Settings put back afterwards.
+
+Findings
+1. The setting is ignored where the SDR conversion of HDR videos is active for the display.
+   CDVDVideoCodecFFmpeg::Open() enters the new branch only when m_dvPlainPQ and m_dvPlainHLG are
+   both false. Those say that this display gets the SDR conversion for HDR10 and for HLG videos;
+   they do not depend on the video being opened. So on an SDR display, on an HDR display with
+   Kodi's HDR setting off, or on an HDR display without HLG, with HDR videos on an SDR display at
+   its default (YBLOD's SDR conversion), an SDR video never reaches the engine, and no log line
+   says so. Seen in the virtual machine (an SDR display) and confirmed by switching that setting
+   to Kodi's tone mapping, after which the branch is taken. On an HDR display with Kodi's HDR
+   setting on and HLG in its EDID both are false and the branch is taken, by the code. Not fixed
+   in this release; in the notes. The condition should apply to HDR videos only.
+
+Limits
+- No hardware run. The image was not installed on any machine: nothing here ran on Intel, AMD or
+  NVIDIA graphics, on a television, with a hardware decoder or with the engine started from
+  Kodi. With the setting off this release relies on the file comparison with 0.6.1, the reading
+  of kodi-9970 above and the virtual machine.
+- The new setting has never shown a picture through the engine in YBLOD's Kodi. Pull request 45
+  records the same Kodi code in a development Kodi with its own presentation thread on an AMD
+  Ryzen with Vega 8 graphics at 3840x2160: an HDR10 film at 5.1 ms of GPU a picture and an SDR
+  1080p film at 7.2 ms, the connector's HDR metadata matching the source. Those figures do not
+  carry over to YBLOD's Kodi.
+- The virtual machine was started from the release's KERNEL, not through the image's boot
+  loader, which this check did not run.
+- The engine tests ran on the harness's build of the source, not on the image's library.
+- With Output mode set to Off the setting still sends SDR and HDR10 videos to the engine (pull
+  request 45, not changed).
+- All of 0.6.1's limits apply to what 0.6.2 takes from it unchanged.
