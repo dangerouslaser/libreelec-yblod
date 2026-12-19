@@ -26,10 +26,18 @@
  *                        crop, in the picture's pixels; fractions taken)
  *     --brightness B, --contrast C
  *                        dvvk_set_view's (Kodi's: 0 and 1 change nothing)
+ *     --view-dest X,Y,W,H the destination that comes with the view (from
+ *                        --view-from on; --dest's before), as Kodi sends it;
+ *                        a crop also ends --cb1's contract, as there
+ *     --view-from N      the view from picture N on (none before); the
+ *                        summary then gives submit's longest call from
+ *                        picture N on (with --scaler-from: from the earlier)
  *     --overlay FILE     the overlay: raw BGRA of the canvas's size (ARGB8888 bytes, as
  *                        `ffmpeg -i shot.png -vf scale=3840:2160 -pix_fmt bgra
  *                        -f rawvideo FILE`), premultiplied; pixels inside
  *                        --dest are made transparent (the hole)
+ *     --overlay-from N   the overlay from picture N on (none before; the
+ *                        summary's longest submit as --view-from's)
  *     --mode M           none: no overlay; static: the same overlay every
  *                        frame; change: every pixel changes every frame (two
  *                        buffers alternating); rect: only a 256x256 square
@@ -298,7 +306,9 @@ int main(int argc, char **argv)
 {
     int frames = 240, fel = 1, scaler = DVVK_EL_ANNEXB, have_dest = 0, desktop = 0, fp16 = 0, cb1 = 0, flip = 0;
     unsigned cm4 = 0, cm4_trigger = 0, cm4_headroom = 20, tv_peak = 0, no_l2 = 0, output = DVVK_OUTPUT_DV;
-    int hdr10plus_v0 = 0, upscaler = DVVK_SCALER_BILINEAR, scaler_from = 0, have_view = 0;
+    int hdr10plus_v0 = 0, upscaler = DVVK_SCALER_BILINEAR, scaler_from = 0, have_view = 0, view_from = 0,
+        overlay_from = 0, have_view_dest = 0;
+    unsigned vdx = 0, vdy = 0, vdw = 0, vdh = 0;
     dvvk_view view = {{0, 0, 0, 0}, 0.0f, 1.0f, {0, 0}};
     uint32_t last_dm_status = UINT32_MAX;
     int dump_at[MAX_DUMPS], dumps = 0, dumped = 0, metadata_frames = 2;
@@ -370,12 +380,20 @@ int main(int argc, char **argv)
             if (sscanf(argv[++i], "%f,%f,%f,%f", &view.crop[0], &view.crop[1], &view.crop[2], &view.crop[3]) != 4)
                 return fprintf(stderr, "--view X,Y,W,H\n"), 2;
             have_view = 1;
-        } else if (!strcmp(argv[i], "--brightness") && i + 1 < argc)
+        } else if (!strcmp(argv[i], "--view-dest") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%u,%u,%u,%u", &vdx, &vdy, &vdw, &vdh) != 4)
+                return fprintf(stderr, "--view-dest X,Y,W,H\n"), 2;
+            have_view_dest = 1;
+        } else if (!strcmp(argv[i], "--view-from") && i + 1 < argc)
+            view_from = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--brightness") && i + 1 < argc)
             view.brightness = (float)atof(argv[++i]), have_view = 1;
         else if (!strcmp(argv[i], "--contrast") && i + 1 < argc)
             view.contrast = (float)atof(argv[++i]), have_view = 1;
         else if (!strcmp(argv[i], "--overlay") && i + 1 < argc)
             overlay_path = argv[++i];
+        else if (!strcmp(argv[i], "--overlay-from") && i + 1 < argc)
+            overlay_from = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--mode") && i + 1 < argc)
             mode = argv[++i];
         else if (!strcmp(argv[i], "--white") && i + 1 < argc)
@@ -527,7 +545,7 @@ int main(int argc, char **argv)
     }
     if (upscaler && !scaler_from && dvvk_set_scaler(e, (uint32_t)upscaler))
         return fprintf(stderr, "dvvk_set_scaler failed\n"), 1;
-    if (have_view && dvvk_set_view(e, &view))
+    if (have_view && !view_from && dvvk_set_view(e, &view))
         return fprintf(stderr, "dvvk_set_view failed\n"), 1;
     for (int i = 0; i < SLOTS; i++)
         if (dvvk_set_output(e, (uint32_t)i, out[i].fd, out[i].stride))
@@ -594,7 +612,13 @@ int main(int argc, char **argv)
     int have[SLOTS] = {0};
     memset(held, 0, sizeof(held));
     double period = rate > 0 ? 1000.0 / rate : 0, t_next = now_ms();
-    double submit_sum = 0, submit_max = 0, wait_sum = 0;
+    double submit_sum = 0, submit_max = 0, wait_sum = 0, change_max = 0;
+    int change_from = 0;
+    for (int c = 0; c < 3; c++) {
+        int from = c == 0 ? view_from : c == 1 ? scaler_from : overlay_from;
+        if (from && (!change_from || from < change_from))
+            change_from = from;
+    }
     int n = 0, refused = 0, flagged = 0, ov_before = 0;
     unsigned packet_id = 0;
     int cb1_sent = 0, cb1_refresh = 0;
@@ -749,7 +773,12 @@ int main(int argc, char **argv)
                 fclose(mf);
             }
         }
-        int resized = dw != w || dh != h;
+        /* as Kodi sends a view: its destination with it, a crop as a resize */
+        int viewing = have_view && n >= view_from;
+        int cropped = viewing && view.crop[2] > 0 && view.crop[3] > 0;
+        if (viewing && have_view_dest)
+            x = vdx, y = vdy, dw = vdw, dh = vdh;
+        int resized = cropped || dw != w || dh != h;
         int siting = cb1_siting(p.bl->chroma_location, (const AVDOVIMetadata *)md_data);
         int contract = cb1 && !resized && siting >= 0;
         if (contract) {
@@ -761,7 +790,8 @@ int main(int argc, char **argv)
             }
         }
         int changing = !strcmp(mode, "change") || !strcmp(mode, "rect");
-        if (use_overlay && (changing || n == 0)) {
+        int shows = use_overlay && n >= overlay_from;
+        if (shows && (changing || n == overlay_from)) {
             int which = changing ? (n & 1) : 0;
             /* rect: say where it changed (KWin's damage); change: nothing said
              * (everywhere) */
@@ -774,23 +804,25 @@ int main(int argc, char **argv)
             if (dvvk_set_overlay_ex(e, &db, (uint64_t)n + 1, flip ? DVVK_OVERLAY_FLIP_Y : 0))
                 return fprintf(stderr, "overlay refused\n"), 1;
         }
-        dvvk_frame f = {.plan = {.width = w, .height = h, .x = x, .y = y, .dw = dw == w && dh == h ? 0 : dw,
-                                 .dh = dw == w && dh == h ? 0 : dh,
+        dvvk_frame f = {.plan = {.width = w, .height = h, .x = x, .y = y, .dw = dw == w && dh == h && !cropped ? 0 : dw,
+                                 .dh = dw == w && dh == h && !cropped ? 0 : dh,
                                  .chroma_top_left = (uint32_t)(contract ? siting == 1 : top_left),
                                  .has_el = (uint32_t)has_el, .nv12 = (uint32_t)nv12,
                                  .el_scaler = (uint32_t)(contract ? DVVK_EL_ANNEXB : scaler), .fel = (uint32_t)fel,
                                  .packet_id = packet_id, .refresh = (uint32_t)(contract ? cb1_refresh : n == 0),
-                                 .cb1_contract = (uint32_t)contract, .overlay = (uint32_t)use_overlay,
+                                 .cb1_contract = (uint32_t)contract, .overlay = (uint32_t)shows,
                                  .overlay_visible_before = (uint32_t)ov_before, .pts = p.bl->pts, .white_nits = white,
                                  .dm_options = DVVK_DM_OPTIONS(cm4, cm4_trigger, cm4_headroom, no_l2, tv_peak)},
                         .bl_surface = p.bl_surface, .el_surface = has_el ? p.el_surface : 0xffffffffu,
                         .metadata = md_data, .metadata_size = md_size, .output = (uint32_t)slot,
-                        .flags = (use_overlay ? DVVK_FRAME_AUTO_OVERLAY : 0) | (desktop ? DVVK_FRAME_DESKTOP : 0)};
+                        .flags = (shows ? DVVK_FRAME_AUTO_OVERLAY : 0) | (desktop ? DVVK_FRAME_DESKTOP : 0)};
         memcpy(f.plan.rgb_to_lms, rgb_to_lms, sizeof(rgb_to_lms));
         packet_id = (packet_id + 1) & 0xf;
-        ov_before = use_overlay;
+        ov_before = shows;
         if (upscaler && scaler_from && n == scaler_from && dvvk_set_scaler(e, (uint32_t)upscaler))
             return fprintf(stderr, "dvvk_set_scaler failed\n"), 1;
+        if (have_view && view_from && n == view_from && dvvk_set_view(e, &view))
+            return fprintf(stderr, "dvvk_set_view failed\n"), 1;
         if (period > 0)
             sleep_until(t_next);
         t_next += period;
@@ -805,6 +837,8 @@ int main(int argc, char **argv)
         submit_sum += sub;
         if (sub > submit_max)
             submit_max = sub;
+        if (change_from && n >= change_from && sub > change_max)
+            change_max = sub;
         if (rv) {
             if (refused++ < 3)
                 fprintf(stderr, "frame %d refused: %d\n", n, rv);
@@ -848,6 +882,8 @@ int main(int argc, char **argv)
     printf("dvvk-bench: %d pictures in %.0f ms (%.2f fps), refused %d, flagged %d; submit avg %.2f max %.2f ms; "
            "slot waits %.1f ms total\n", n, total, n * 1000.0 / total, refused, flagged,
            n ? submit_sum / n : 0, submit_max, wait_sum);
+    if (change_from)
+        printf("dvvk-bench: submit from picture %d: max %.2f ms\n", change_from, change_max);
     if (source == 3)
         printf("dvvk-bench: hdr10plus: %d pictures converted, %d not\n", h10p_converted, h10p_failed);
     if (dump && n && !dumps)

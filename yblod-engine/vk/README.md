@@ -422,10 +422,24 @@ shift crop the picture, and brightness and contrast change it.
   So it is Kodi's GLES renderer's arithmetic on the same signal: an SDR
   video's gamma R'G'B', an HDR10 video's PQ R'G'B'. The letterbox stays black.
 - *Variants.* The view's code is in pack variants of its own (`VIEW` 1),
-  made on the first frame with a view, as the FSR ones are (dvvk-prepare
-  leaves them out); a frame without one runs the variants it ran before.
-  On an AMD iGPU a view variant takes 0.35 to 0.5 s to compile the first
-  time (a few dropped frames, once), about 40 ms from the pipeline cache.
+  as the FSR ones are (dvvk-prepare leaves them out); a frame without one
+  runs the variants it ran before. No pack variant is made on the thread
+  that submits frames once one has been shown (src/maker.rs): a thread of
+  its own at the lowest priority makes them, and until it has, frames keep
+  the view and upscaler shown so far with the destination and CB1 contract
+  the player sent with them (a change lands a few frames late) and the
+  overlay as the last frame had it (an overlay that comes or goes, a few
+  frames late). It also makes ahead what frames like the current one
+  take with a view or with the overlay shown or gone. On an AMD iGPU a
+  variant takes 0.35 to 0.5 s to compile the first time, about 40 ms from
+  the pipeline cache, which it writes back. The first frame after
+  dvvk_create, and one with nothing made to fall back on (a route not seen
+  before), still make what they need themselves. `tools/change-check.sh
+  28yl-p81.mkv` (an empty pipeline cache, 24 pictures a second): no submit
+  over 8 ms after a view, brightness and contrast, FSR 1, or Kodi's zoom
+  (a crop with its destination and the toast, after CB1's contract) set at
+  picture 2 or 30; the last picture as with it from the start, and the one
+  at the change either the one without it or the one with it.
 - *Checks.* Without a view every code path is the one before it (golden,
   the strict SDR hashes and the HDR10 dumps are unchanged). `tools/view-check.sh
   28yl-p81.mkv` with `dvvk-view-compare`: a neutral view gives the bytes of
@@ -442,6 +456,7 @@ headless; `--flip` for Kodi's GUI framebuffer, `--el-scaler`, `--output hdr10|hd
 `golden.sha256` (the byte-for-byte oracle; runs in the image's root, busybox
 included), `scaler-check.sh` with `dvvk-scaler-compare` and `scaler.sha256`,
 `view-check.sh` with `dvvk-view-compare`,
+`change-check.sh` (`--view-from`, `--view-dest`, `--overlay-from`),
 `dvvk-routes`, `dvvk-fence`, `vkprobe`, `dvvk-prepare`, and the
 `dvvk-interop` binary in the crate. `cargo test` covers plan.c's packets, CB1's
 order and ids, CM4, pack selection, damage and the ABI layouts (CPU only).

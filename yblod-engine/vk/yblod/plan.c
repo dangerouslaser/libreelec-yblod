@@ -574,6 +574,11 @@ void dvvk_plan_state_free(dvvk_plan_state *s)
     free(s);
 }
 
+void dvvk_plan_state_copy(dvvk_plan_state *to, const dvvk_plan_state *from)
+{
+    memcpy(to, from, sizeof(*to));
+}
+
 /* The packet id. CB1's (the contract): advanced only when the payload
  * differs from the previous picture's (dv_packet_sequence_next in the
  * LibreELEC port's source_geometry.c; dvbridge_dv_metadata_output). Otherwise

@@ -131,6 +131,8 @@ typedef struct dvvk_plan_state dvvk_plan_state;
 dvvk_plan_state *dvvk_plan_state_new(void);
 void dvvk_plan_state_reset(dvvk_plan_state *state);
 void dvvk_plan_state_free(dvvk_plan_state *state);
+/* `to` becomes `from` as it is (the engine plans a frame again from it). */
+void dvvk_plan_state_copy(dvvk_plan_state *to, const dvvk_plan_state *from);
 /* The canvas dvvk_plan_in's destination is placed in (a new state's is
  * 3840x2160; a reset keeps it): the engine's, dvvk_create_canvas. */
 void dvvk_plan_state_canvas(dvvk_plan_state *state, unsigned width, unsigned height);

@@ -17,6 +17,8 @@ pub mod power;
 pub mod scaler;
 pub mod view;
 
+mod maker;
+
 mod fault;
 
 mod construction;

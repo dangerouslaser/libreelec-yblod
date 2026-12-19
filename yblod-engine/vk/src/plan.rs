@@ -144,6 +144,11 @@ impl PlanState {
         let c = crop.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         unsafe { dvvk_plan_state_crop(self.0.as_ptr(), c) };
     }
+
+    /// This state becomes `other` as it is.
+    pub fn copy_from(&mut self, other: &PlanState) {
+        unsafe { dvvk_plan_state_copy(self.0.as_ptr(), other.0.as_ptr()) };
+    }
 }
 
 impl Drop for PlanState {
@@ -165,6 +170,7 @@ extern "C" {
     fn dvvk_plan_state_reset(state: *mut RawPlanState);
     fn dvvk_plan_state_canvas(state: *mut RawPlanState, width: u32, height: u32);
     fn dvvk_plan_state_crop(state: *mut RawPlanState, crop: *const f32);
+    fn dvvk_plan_state_copy(to: *mut RawPlanState, from: *const RawPlanState);
     fn dvvk_plan_state_free(state: *mut RawPlanState);
     fn dvvk_plan_layout(out: *mut usize);
 }
