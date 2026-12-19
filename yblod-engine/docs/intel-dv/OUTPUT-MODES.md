@@ -296,6 +296,50 @@ colours, so few samples are exact and it is the cheapest. The exact-weight
 lookup itself adds 1 to 2.5 ms where it is used (measured against the
 sampler on the same displays).
 
+### SDR videos as they are
+
+After 0.6.0. `{DVVK_OUTPUT_SDR, DVVK_SDR_VIDEO}` (where `dvvk_sdr_flags`
+has it), with `dvvk_sdr_to_dovi`'s metadata, shows an ordinary SDR video
+through the SDR output without converting it, so that a player can send
+every title through the engine: the video's Y'CbCr, through its own matrix
+(BT.709, BT.601, or BT.2020 non-constant luminance) and range, are the
+display's R'G'B'. There is no curve and no gamut mapping, and the display's
+primaries are BT.709: a video made for other primaries is the player's to
+keep (Kodi's renderer converts them).
+
+- **Metadata.** `dvvk_sdr_to_dovi` makes it from the matrix, the range and
+  the samples' depth: an identity composer at that depth (8-bit NV12 takes
+  the planner's piecewise route, 10-bit P010 the single one) and the
+  matrix scaled to the 12-bit signal, with whole 12-bit codes as offsets
+  (256 for limited-range luma, 2048 for chroma), the only ones the planner
+  takes; its scaling then moves neutral chroma by half a 12-bit code, at
+  most a fifteenth of an output code.
+- **Map.** The reconstruction's R'G'B' clamped to 0..1 (`MAP_SDR` 3),
+  computed for every pixel: a matrix needs no lookup, so the 3D LUT is not
+  read.
+- **Output.** 8 bits, `DVVK_SDR_LIMITED` as for the others; rounded with
+  `DVVK_SDR_NO_DITHER`, which an 8-bit video wants (every code is then the
+  video's own), dithered otherwise (a 10-bit video). Not with GAMMA22, HLG,
+  POWER, BLACK or BT2020 (-2). Chroma as for every SDR picture: each pixel
+  its own, from samples sited left (or top-left at 10 bits).
+
+**Checks.** `sdr-check.sh` plays the two videos `sdr-video-clips.sh` makes
+(FFmpeg's testsrc2 as 8-bit H.264 and 10-bit HEVC, 1920x1080, BT.709 limited
+range) in five pictures (fitted into 3840x2160 and shown at 1920x1080,
+rounded and dithered, limited range with the GUI): every sample within one
+code of the CPU map, at least 99.9993 % of a channel's samples equal. The
+92 earlier pictures and their hashes, golden.sh's hashes and the HDR10
+dumps are unchanged. Apart from the engine's own CPU map, the output was
+compared with the textbook matrices in double precision (BT.709, BT.601
+and BT.2020, limited and full range, 8 and 10 bits): where the chroma is
+flat, 99.92 to 100 % of the samples are the rounded exact code and the rest
+one code off; over all pixels the picture fits left-sited linear chroma
+(62.7 dB at 8 bits, 66.8 dB at 10).
+
+**Cost.** An 8-bit 1920x1080 video at 3840x2160 takes 11.2 ms a picture on
+the UHD 770 (11.5 ms dithered), where 1917's Convert to SDR took 17.8 ms in
+the same session (a busier host than the table above's 10.9 ms).
+
 ## Player-led Dolby Vision and HDR10 Rendering Reference
 
 After 0.5.1. In the engine, and in Kodi since kodi-9965 (player-led) and
@@ -326,6 +370,14 @@ CroqueMr's CB1 maps Dolby Vision to a stated display with one recipe, his
 | --- | --- | --- |
 | Player-led Dolby Vision (CB1's "LLDV Reference - Native") | `{DVVK_OUTPUT_LLDV, 0 or DVVK_LLDV_10BIT, the TV's peak, its black, {gamut}}`, the TV's primaries with `dvvk_set_display_primaries` (first) | The Dolby VSIF with the low-latency bit, AVI YCbCr 4:2:2 BT.2020 limited range, **no** HDR static metadata InfoFrame: this tree's kernel does that for the 12-bit 4:2:2 carrier when `DVBRIDGE_TUNNEL_FORMAT` is "lldv". The TV shows the picture without mapping it again. |
 | HDR10 Rendering Reference (CB1's "LLDV Reference - HDR10 Output") | `{DVVK_OUTPUT_HDR10, DVVK_HDR10_TARGET, peak 50..10000, black 0..0.5, {DVVK_GAMUT_*}}` (CB1's black presets: OLED 0, LCD 0.005, projector 0.05; gamut P3-D65 by default) | As Convert to HDR10, with `dvvk_output_signal`'s static metadata: the virtual target's primaries, max and min luminance, MaxCLL and MaxFALL 0. |
+
+Outside CB1's recipe, `{DVVK_OUTPUT_HDR10, DVVK_HDR10_SOURCE, 0, 0}` (where
+`dvvk_hdr10_flags` has it) sends the reconstruction without tone mapping,
+the picture of Convert to HDR10+, in the HDR10 carrier with the source's own
+static metadata (`dvvk_output_signal`: L6's mastering maximum and minimum,
+MaxCLL and MaxFALL, L9's primaries) and no HDR10+ InfoFrame: the TV maps it.
+For a plain HDR10 video with `dvvk_hdr10_to_dovi`'s metadata that is the
+video as it was mastered, made by the engine rather than Kodi's renderer.
 
 `dvvk_lldv_display_from_vsvdb` gives the LLDV target from the TV's Dolby
 Vision VSVDB (version 1 or 2; CB1's Kodi parser): the peak and black go in

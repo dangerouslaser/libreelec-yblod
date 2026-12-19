@@ -21,6 +21,8 @@
  *     --no-dither        SDR: rounded codes in --out
  *     --hlg              SDR: the source is HLG (DVVK_SDR_HLG; a fixture of
  *                        dvvk_hdr10_to_dovi: dvvk-bench --source hlg --metadata)
+ *     --sdr-video        SDR: the source is an SDR video (DVVK_SDR_VIDEO; a
+ *                        fixture of dvvk_sdr_to_dovi: dvvk-bench --source sdr)
  *     --frame DUMP       a Dolby Vision tunnel dump (dvvk-bench --dump, output
  *                        dv) mapped pixel by pixel: the share of its pixels
  *                        in cells the bake would mark, the LUT's error on it.
@@ -455,6 +457,8 @@ int main(int argc, char **argv)
             mode.flags |= DVVK_SDR_NO_DITHER;
         else if (!strcmp(argv[i], "--hlg"))
             mode.flags |= DVVK_SDR_HLG;
+        else if (!strcmp(argv[i], "--sdr-video"))
+            mode.flags |= DVVK_SDR_VIDEO;
         else if (!strcmp(argv[i], "--src") && i + 1 < argc)
             src = argv[++i];
         else if (!strcmp(argv[i], "--l1") && i + 1 < argc)

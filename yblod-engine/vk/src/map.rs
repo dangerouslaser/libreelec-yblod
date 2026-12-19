@@ -13,10 +13,19 @@ pub const DVVK_OUTPUT_LLDV: u32 = 4;
 /// dvvk_output_mode.flags of the display-targeted outputs: DVVK_HDR10_TARGET
 /// (HDR10), DVVK_LLDV_10BIT (LLDV); dvvk_target_flags.
 pub const TARGET_FLAGS: u32 = 1;
+/// DVVK_HDR10_SOURCE: HDR10 untone-mapped, with the source's static metadata.
+pub const HDR10_SOURCE: u32 = 2;
+/// dvvk_output_mode.flags an HDR10 output takes: DVVK_HDR10_TARGET,
+/// DVVK_HDR10_SOURCE (not both); dvvk_hdr10_flags.
+pub const HDR10_FLAGS: u32 = 1 | HDR10_SOURCE;
 /// dvvk_output_mode.flags an SDR output takes (DVVK_SDR_*: gamma 2.2,
 /// limited range, no dither, an HLG source; CB1's targets: a pure power,
-/// the black as given, BT.2020).
-pub const SDR_FLAGS: u32 = 127;
+/// the black as given, BT.2020; an SDR video).
+pub const SDR_FLAGS: u32 = 255;
+/// DVVK_SDR_VIDEO, and the SDR flags it is not with (GAMMA22, HLG, POWER,
+/// BLACK, BT2020).
+const SDR_VIDEO: u32 = 128;
+const SDR_NOT_VIDEO: u32 = 1 | 8 | 16 | 32 | 64;
 /// DVVK_SDR_GAMMA22, DVVK_SDR_POWER, DVVK_SDR_BLACK.
 const SDR_GAMMA22: u32 = 1;
 const SDR_POWER: u32 = 16;
@@ -50,6 +59,7 @@ pub const GAMUT_SIZE: [u32; 3] = [48, 32, 256];
 const MAP_SDR: u32 = 4;
 const MAP_GAMUT: u32 = 8;
 const MAP_HLG: u32 = 32;
+const MAP_SDR_VIDEO: u32 = 1024;
 const MAP_EXPERT: u32 = 256;
 const MAP_LLDV: u32 = 512;
 
@@ -181,6 +191,7 @@ pub fn mode_supported(mode: &OutputMode) -> bool {
 /// dv_map.c; the black's bound depends on the VSVDB's version).
 pub fn mode_supported_with(mode: &OutputMode, display: &DisplayPrimaries) -> bool {
     match mode.mode {
+        DVVK_OUTPUT_HDR10 if mode.flags == HDR10_SOURCE => mode.peak_nits == 0.0 && mode.min_nits == 0.0,
         DVVK_OUTPUT_HDR10 | DVVK_OUTPUT_LLDV if mode.mode == DVVK_OUTPUT_LLDV || mode.flags != 0 => {
             unsafe { dvvk_map_target_valid(mode, display) == 1 }
         }
@@ -195,6 +206,7 @@ pub fn mode_supported_with(mode: &OutputMode, display: &DisplayPrimaries) -> boo
             let gamma = mode.reserved[0];
             let power = mode.flags & SDR_POWER != 0;
             mode.flags & !SDR_FLAGS == 0
+                && (mode.flags & SDR_VIDEO == 0 || mode.flags & SDR_NOT_VIDEO == 0)
                 && mode.peak_nits >= 0.0
                 && mode.min_nits >= 0.0
                 && (20.0..=1000.0).contains(&white)
@@ -220,6 +232,11 @@ impl Map {
     /// SDR output of an HLG source (DVVK_SDR_HLG): its own pipelines.
     pub fn hlg(&self) -> bool {
         self.flags() & MAP_HLG != 0
+    }
+
+    /// SDR output of an SDR video (DVVK_SDR_VIDEO): its own pipelines.
+    pub fn sdr_video(&self) -> bool {
+        self.flags() & MAP_SDR_VIDEO != 0
     }
 
     /// A display-targeted output (CB1's Expert recipe): its own pipelines.
@@ -364,8 +381,16 @@ mod tests {
             // BT.2020, with the rest
             (sdr(bt2020, 0.0, 0.0, 0), true),
             (sdr(power | black | bt2020 | 2 | 8, 100.0, 0.0, 2400), true),
+            // an SDR video: limited range and rounding, not another display
+            (sdr(128, 100.0, 0.0, 0), true),
+            (sdr(128 | 2 | 4, 0.0, 0.0, 0), true),
+            (sdr(128 | 1, 100.0, 0.0, 0), false),
+            (sdr(128 | 8, 100.0, 0.0, 0), false),
+            (sdr(128 | power, 100.0, 0.0, 2400), false),
+            (sdr(128 | black, 100.0, 0.0, 0), false),
+            (sdr(128 | bt2020, 100.0, 0.0, 0), false),
             // what no library knows yet
-            (sdr(128, 100.0, 0.0, 0), false),
+            (sdr(256, 100.0, 0.0, 0), false),
             (OutputMode { reserved: [0, 1, 0, 0], ..sdr(0, 100.0, 0.0, 0) }, false),
             (OutputMode { reserved: [2400, 0, 0, 1], ..sdr(power, 100.0, 0.0, 2400) }, false),
         ];
@@ -454,6 +479,11 @@ mod tests {
             (target(h, 1, f32::NAN, 0.0, 0), none, false),
             (target(h, 1, 1000.0, 0.0, 4), none, false),
             (target(h, 3, 1000.0, 0.0, 0), none, false),
+            // the source's own signal: no display
+            (target(h, 2, 0.0, 0.0, 0), none, true),
+            (target(h, 2, 1000.0, 0.0, 0), none, false),
+            (target(h, 2, 0.0, 0.005, 0), none, false),
+            (target(h, 6, 0.0, 0.0, 0), none, false),
             (OutputMode { reserved: [0, 0, 1, 0], ..target(h, 1, 1000.0, 0.0, 0) }, none, false),
             // LLDV: without primaries the black up to 0.5, a version 1 block 1, version 2 1.029
             (target(l, 0, 600.0, 0.0, 0), none, true),
@@ -504,6 +534,15 @@ mod tests {
         assert_eq!(s.primaries, [[34000, 16000], [13250, 34500], [7500, 3000]]);
         let rec709 = plan(target(DVVK_OUTPUT_HDR10, 1, 100.0, 0.05, 1), &none);
         assert_eq!(rec709.signal.primaries, [[32000, 16500], [15000, 30000], [7500, 3000]]);
+        // the source's own: the same picture as HDR10+'s, untone-mapped
+        let source = plan(target(DVVK_OUTPUT_HDR10, HDR10_SOURCE, 0.0, 0.0, 0), &none);
+        let hdr10plus = plan(target(DVVK_OUTPUT_HDR10PLUS, 0, 0.0, 0.0, 0), &none);
+        assert!(!source.expert() && source.flags() & 1 == 0);
+        assert_eq!(source.key, hdr10plus.key);
+        assert_eq!((source.signal.mode, source.signal.eotf, source.signal.primaries), (1, 2, plain.signal.primaries));
+        let (s, p) = (source.signal, plain.signal);
+        assert_eq!((s.max_luminance, s.min_luminance, s.max_cll, s.max_fall), (1000, 50, 900, 200));
+        assert_eq!((p.max_luminance, p.min_luminance, p.max_cll, p.max_fall), (1000, 0, 0, 0));
     }
 
     /// dvvk_lldv_display_from_vsvdb through the Rust export: a version 2

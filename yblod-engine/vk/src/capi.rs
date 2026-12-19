@@ -359,6 +359,13 @@ pub extern "C" fn dvvk_target_flags() -> u32 {
     crate::map::TARGET_FLAGS
 }
 
+/// dvvk_hdr10_flags (optional symbol): the DVVK_OUTPUT_HDR10 flags this
+/// library takes (DVVK_HDR10_TARGET, DVVK_HDR10_SOURCE).
+#[no_mangle]
+pub extern "C" fn dvvk_hdr10_flags() -> u32 {
+    crate::map::HDR10_FLAGS
+}
+
 /// dvvk_lldv_display_from_vsvdb (optional symbol): a display's LLDV target
 /// from its Dolby Vision VSVDB (CB1's Kodi parser, yblod/lldv_vsvdb.c).
 ///
@@ -490,6 +497,22 @@ pub unsafe extern "C" fn dvvk_hdr10_to_dovi(
     guarded("hdr10_to_dovi", DVVK_BACKEND, || {
         crate::hdr10plus::static_to_dovi(hdr10, out as *mut u8, capacity, out_size)
     })
+}
+
+/// dvvk_sdr_to_dovi (optional symbol, with DVVK_SDR_VIDEO): an ordinary SDR
+/// video's matrix and range as Dolby Vision metadata with an identity
+/// composer (include/dv_engine_vk.h).
+///
+/// # Safety
+/// The pointers as the header documents them.
+#[no_mangle]
+pub unsafe extern "C" fn dvvk_sdr_to_dovi(
+    video: *const crate::hdr10plus::SdrVideo,
+    out: *mut c_void,
+    capacity: usize,
+    out_size: *mut usize,
+) -> i32 {
+    guarded("sdr_to_dovi", DVVK_BACKEND, || crate::hdr10plus::sdr_to_dovi(video, out as *mut u8, capacity, out_size))
 }
 
 /// The CM4 / L2 result of the last frame planned (dvvk_plan.dm_status:

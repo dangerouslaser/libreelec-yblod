@@ -146,9 +146,12 @@ static int sdr_display(const dvvk_output_mode *mode, float *white, float *black,
             return 0;
     if (f & DVVK_SDR_BLACK ? !(*black >= 0 && *black <= 5 && *black < *white) : !(*black < *white / 20))
         return 0;
+    if ((f & DVVK_SDR_VIDEO) &&
+        (f & (DVVK_SDR_GAMMA22 | DVVK_SDR_HLG | DVVK_SDR_POWER | DVVK_SDR_BLACK | DVVK_SDR_BT2020)))
+        return 0;
     return isfinite(*white) && isfinite(*black) && *white >= 20 && *white <= 1000 &&
            !(f & ~(DVVK_SDR_GAMMA22 | DVVK_SDR_LIMITED | DVVK_SDR_NO_DITHER | DVVK_SDR_HLG | DVVK_SDR_POWER |
-                   DVVK_SDR_BLACK | DVVK_SDR_BT2020));
+                   DVVK_SDR_BLACK | DVVK_SDR_BT2020 | DVVK_SDR_VIDEO));
 }
 
 /* The display a display-targeted mode states, as CB1's policy (Kodi's
@@ -498,7 +501,8 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
     if (!mode || !metadata || !out || metadata_size < sizeof(AVDOVIMetadata) ||
         (uintptr_t)metadata % _Alignof(AVDOVIMetadata))
         return -1;
-    if (mode->mode == DVVK_OUTPUT_LLDV || (mode->mode == DVVK_OUTPUT_HDR10 && mode->flags))
+    const int source = mode->mode == DVVK_OUTPUT_HDR10 && mode->flags == DVVK_HDR10_SOURCE;
+    if (mode->mode == DVVK_OUTPUT_LLDV || (mode->mode == DVVK_OUTPUT_HDR10 && mode->flags && !source))
         return expert_plan(mode, display, metadata, metadata_size, out);
     const int sdr = mode->mode == DVVK_OUTPUT_SDR;
     if (mode->mode != DVVK_OUTPUT_HDR10 && mode->mode != DVVK_OUTPUT_HDR10PLUS && !sdr)
@@ -512,13 +516,14 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
 
     /* dvbridge_hdr10_target: the output's peak is L6's mastering maximum, else
      * the source's maximum (source_max_pq). */
-    float peak = l6 && l6->l6.max_luminance > 0 && l6->l6.max_luminance <= 10000 ? l6->l6.max_luminance : 0;
+    const int l6_peak = l6 && l6->l6.max_luminance > 0 && l6->l6.max_luminance <= 10000;
+    float peak = l6_peak ? l6->l6.max_luminance : 0;
     if (!peak && colour->source_max_pq > 0 && colour->source_max_pq <= 4095)
         peak = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, colour->source_max_pq / 4095.0f);
     if (!isfinite(peak) || peak < 1 || peak > 10000)
         return -2;
     float white = 0, black = 0, gamma = 0;
-    if (sdr ? !sdr_display(mode, &white, &black, &gamma) : mode->peak_nits > 0)
+    if (sdr ? !sdr_display(mode, &white, &black, &gamma) : mode->peak_nits > 0 || (source && mode->min_nits != 0))
         return -1;   /* HDR10 for a target display: not yet */
 
     /* pl_map_avdovi_metadata, then render_picture's Basic branch */
@@ -533,6 +538,8 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
     /* A plain HLG video (dvvk_hdr10_to_dovi's metadata): no mastering display
      * and no L1; libplacebo's HLG is BT.2100's 1000 cd/m2 display. */
     const int hlg = sdr && (mode->flags & DVVK_SDR_HLG);
+    /* an SDR video (dvvk_sdr_to_dovi's metadata): its R'G'B' are the display's */
+    const int video = sdr && (mode->flags & DVVK_SDR_VIDEO);
     if (hlg)
         src = (struct pl_color_space) {.primaries = PL_COLOR_PRIM_BT_2020, .transfer = PL_COLOR_TRC_HLG};
     enum pl_hdr_metadata_type meta;
@@ -649,9 +656,9 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
     rows(g->lms2ipt, &pl_ipt_lms2ipt);
     rows(g->ipt2lms, &pl_ipt_ipt2lms);
     g->lut_n = 65;
-    /* HDR10+ (CB1's DV -> HDR10+): the reconstruction in BT.2020 PQ without
-     * tone mapping; the receiver applies the HDR10+ curve once. */
-    if (mode->mode != DVVK_OUTPUT_HDR10PLUS && !pl_tone_map_params_noop(&tone)) {
+    /* HDR10+ (CB1's DV -> HDR10+), and HDR10 with DVVK_HDR10_SOURCE: the
+     * reconstruction in BT.2020 PQ without tone mapping; the receiver maps. */
+    if (mode->mode != DVVK_OUTPUT_HDR10PLUS && !source && !video && !pl_tone_map_params_noop(&tone)) {
         g->flags |= DVVK_MAP_TONE;
         if (meta == PL_HDR_METADATA_CIE_Y)
             g->flags |= DVVK_MAP_L1;
@@ -682,6 +689,8 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
             g->flags |= DVVK_MAP_DITHER_ON;
         if (mode->flags & DVVK_SDR_BT2020)
             g->flags |= DVVK_MAP_BT2020;
+        if (video)
+            g->flags |= DVVK_MAP_SDR_VIDEO;
         /* The 3D LUT's box (dvvk_map.h). Luma ends where a grey reaches the
          * curve's input peak and a thirty-second (PQ) more: the scene has
          * little above it, and a narrower box is a finer LUT. Without the
@@ -691,7 +700,8 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
         g->lut_n = DVVK_MAP_SDR_NC;
         g->lut_ny = DVVK_MAP_SDR_NY;
         g->lut_box[0] = 4095.0f;
-        g->lut_box[1] = g->flags & DVVK_MAP_HLG ? DVVK_MAP_SDR_CHROMA_HLG : DVVK_MAP_SDR_CHROMA;
+        g->lut_box[1] = video ? DVVK_MAP_SDR_CHROMA_VIDEO
+                        : g->flags & DVVK_MAP_HLG ? DVVK_MAP_SDR_CHROMA_HLG : DVVK_MAP_SDR_CHROMA;
         if ((g->flags & DVVK_MAP_TONE) && !(g->flags & DVVK_MAP_HLG)) {
             float top = 0.0f;
             for (int i = 0; i < 3; i++) {
@@ -702,7 +712,7 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
             if (top > 0.0f)
                 g->lut_box[0] = fminf(ceilf(top), 4095.0f);
         }
-        if (need_gamut) {
+        if (need_gamut && !video) {
             g->flags |= DVVK_MAP_GAMUT;
             const float range = gamut.max_luma - gamut.min_luma;
             g->gamut_at[0] = 1.0f / range;
@@ -765,6 +775,17 @@ int dvvk_map_plan_display(const dvvk_output_mode *mode, const dvvk_display_prima
     s->max_luminance = (uint16_t)ceilf(peak);
     /* CB1 (Kodi's HDR10 signal): min 0 */
     /* CB1: source MaxCLL/MaxFALL don't measure the converted output: 0 (unknown). */
+    if (source) {
+        /* the output is the source: its own mastering display and light levels */
+        const float min_nits = l6 ? l6->l6.min_luminance / 10000.0f
+                                       : pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, colour->source_min_pq / 4095.0f);
+        if (isfinite(min_nits) && min_nits > 0 && min_nits < peak)
+            s->min_luminance = (uint16_t)lroundf(fminf(min_nits * 10000.0f, 65535.0f));
+        if (l6) {
+            s->max_cll = l6->l6.max_cll;
+            s->max_fall = l6->l6.max_fall;
+        }
+    }
     return 0;
 }
 
@@ -1127,6 +1148,11 @@ uint32_t dvvk_map_rgb(const dvvk_map_gpu *p, const uint32_t *tables, const doubl
     uint32_t regime = 0;
     if (p->flags & DVVK_MAP_EXPERT)
         return expert_rgb(p, tables, nl, rgb);
+    if (p->flags & DVVK_MAP_SDR_VIDEO) {
+        /* dvvk_map_nonlinear clamped them to the display's range */
+        memcpy(rgb, nl, 3 * sizeof(*rgb));
+        return 0;
+    }
     if (p->flags & DVVK_MAP_HLG) {
         /* pl_shader_linearize: HLG's inverse OETF (the scene's light over 12),
          * then its OOTF */
@@ -1208,7 +1234,11 @@ void dvvk_map_nonlinear(const dvvk_map_gpu *p, const double codes[3], double nl[
      * 1.5: PQ's inverse has a pole near 2. HDR10 output keeps CB1's range. */
     /* LLDV: CB1's player-led decode clamps at 0 only (pl_shader_decode_color's
      * PQ EOTF of max(v, 0)) */
-    const double top = p->flags & (DVVK_MAP_HLG | DVVK_MAP_LLDV) ? INFINITY : p->flags & DVVK_MAP_SDR ? 1.5 : 1.0;
+    /* An SDR video's R'G'B' are the display's: 0 .. 1 */
+    const double top = p->flags & (DVVK_MAP_HLG | DVVK_MAP_LLDV) ? INFINITY
+                       : p->flags & DVVK_MAP_SDR_VIDEO              ? 1.0
+                       : p->flags & DVVK_MAP_SDR                    ? 1.5
+                                                                    : 1.0;
     for (int i = 0; i < 3; i++)
         nl[i] = fmin(fmax(nl[i] + p->ycc_offset[i], 0.0), top);
 }

@@ -76,7 +76,8 @@ layout(constant_id = 8) const uint MAP = 0;
 // pair whose difference does not fit, and a pair under the overlay, is
 // computed exactly here. The overlay is OVERLAY 4: the shell's sRGB layer
 // blended over the converted picture, after the map (before it, the layer
-// would go through a curve that follows the film's scenes).
+// would go through a curve that follows the film's scenes). An SDR video's
+// map (MAP_SDR 3) is its matrix alone: every pixel computed, no lookup.
 #define MAP_PARAMS_BINDING 22
 #define MAP_CELLS_BINDING 23
 #define MAP_TABLES_BINDING 25
@@ -938,7 +939,11 @@ void pack_main()
             bool black[4], need[4];
             for (uint i = 0u; i < 4u; i++) {
                 bool marked = MAP == 2u;
-                if (MAP != 2u) {
+                if (MAP_SDR == 3u) {
+                    // an SDR video: its map is a matrix, cheaper than the lookup
+                    m4[i] = map_exact(lv4[i].x, c4[i]);
+                    marked = false;
+                } else if (MAP != 2u) {
                     vec4 v = textureLod(map_lut, t4[i], 0.0);
                     m4[i] = v.rgb * map_node_scale();
                     marked = MAP != 3u && v.a == 0.0;
