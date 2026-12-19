@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sat, 19 Dec 2026 13:42:37 -0500
+Subject: [PATCH] Dolby Vision: output mode Off keeps videos off the engine
+
+Output mode Off is the one switch that returns playback to stock Kodi,
+but SDR and HDR10 videos through the engine (dvbridge.enginevideo,
+kodi-9970) and KODI_ENGINE_VIDEO ignored it: with both on, SDR and
+HDR10 videos still went through the engine.
+
+The decision latched per video is now off when the saved output mode is
+Off, whatever the setting or KODI_ENGINE_VIDEO says, with a log line
+when one of them is on. The setting is greyed out while the output mode
+is Off, and its help text (45190) says so. HDR videos on an SDR display
+keep ignoring Off as before.
+
+Needs kodi-9970.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../resource.language.en_gb/resources/strings.po   |  2 +-
+ system/settings/settings.xml                       |  3 +++
+ .../VideoPlayer/DVDCodecs/Video/DVOutputSettings.h | 14 ++++++++++++--
+ .../VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h |  6 +++---
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp     |  6 +-----
+ 5 files changed, 20 insertions(+), 11 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 587d9602cf..1397173be2 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -26718,5 +26718,5 @@ msgstr ""
+ 
+ #: system/settings/settings.xml
+ msgctxt "#45190"
+-msgid "New and off by default. On: SDR videos, and HDR10 and HDR10+ videos on a TV that takes HDR10, are shown by the Vulkan engine that shows Dolby Vision instead of Kodi's own renderer. A video with a zoom, view mode, brightness, contrast, scaling method other than bilinear or rotation set, an HLG video, and one the engine cannot take play through Kodi's renderer as before. Applies to the next video."
++msgid "New and off by default. On: SDR videos, and HDR10 and HDR10+ videos on a TV that takes HDR10, are shown by the Vulkan engine that shows Dolby Vision instead of Kodi's own renderer. A video with a zoom, view mode, brightness, contrast, scaling method other than bilinear or rotation set, an HLG video, and one the engine cannot take play through Kodi's renderer as before. With Output mode Off, every video plays through Kodi's renderer. Applies to the next video."
+ msgstr ""
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index bf79b579fb..d2b93c8a0a 100755
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -542,6 +542,9 @@
+         <setting id="dvbridge.enginevideo" type="boolean" label="45189" help="45190">
+           <level>1</level>
+           <default>false</default>
++          <dependencies>
++            <dependency type="enable" setting="dvbridge.outputmode" operator="!is">2</dependency>
++          </dependencies>
+           <control type="toggle" />
+         </setting>
+         <setting id="dvbridge.hdr10plussources" type="integer" label="45121" help="45122">
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h
+index b86daa200b..97cd1e5c8b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h
+@@ -8,6 +8,8 @@
+ #include "utils/log.h"
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <mutex>
+ #include <string>
+ 
+@@ -119,7 +121,8 @@ inline std::atomic<bool> playbackHDR10PlusToDV{false};
+ inline std::atomic<bool> playbackHDRSourcesSDR{true};
+ 
+ // Settings > Player > Dolby Vision > SDR and HDR10 videos through the engine
+-// (dvbridge.enginevideo), latched per video (DVBRIDGE::EngineVideo).
++// (dvbridge.enginevideo) or KODI_ENGINE_VIDEO=1, latched per video (DVBRIDGE::EngineVideo).
++// Output mode Off keeps every video on Kodi's renderer whatever these say.
+ inline std::atomic<bool> playbackEngineVideo{false};
+ 
+ // The video OSD's Output mode (CGUIDialogVideoSettings, during playback): another output for
+@@ -369,7 +372,14 @@ inline void SelectOutputSettings(const std::string& path)
+   playbackFallback.store(!settings || settings->GetBool("dvbridge.outputfallback"));
+   playbackHDR10PlusToDV.store(settings && settings->GetInt("dvbridge.hdr10plussources") == 1);
+   playbackHDRSourcesSDR.store(!settings || settings->GetInt("dvbridge.sdrsources") == 0);
+-  playbackEngineVideo.store(settings && settings->GetBool("dvbridge.enginevideo"));
++  const char* forced = std::getenv("KODI_ENGINE_VIDEO");
++  const bool engineVideo = (forced && std::strcmp(forced, "1") == 0) ||
++                           (settings && settings->GetBool("dvbridge.enginevideo"));
++  const bool off = mode == static_cast<int>(OutputMode::Disabled);
++  playbackEngineVideo.store(engineVideo && !off);
++  if (engineVideo && off)
++    CLog::Log(LOGINFO,
++              "Engine video: the output mode is Off: this title plays through Kodi's renderer");
+   playbackHDR10ToDV.store(false);
+   playbackPlainSDR.store(false);
+   playbackSourceHDR10Plus.store(false);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 3a56a18b49..08da794f8c 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -37,9 +37,9 @@ enum : unsigned char
+ // HDR10, HDR10+ and HLG videos are shown by the SDR output here (the window's
+ // PlainSourceSDR): the display is one Kodi would tone-map this video for (hlg: an HLG one).
+ bool PlainSourceOutput(bool hlg);
+-// dvbridge.enginevideo, or KODI_ENGINE_VIDEO=1: the engine shows SDR videos (EngineSDROutput) and, where the TV takes
+-// HDR10, HDR10 ones (EngineHDR10Output). A video or setting it does not take plays through
+-// Kodi's renderer, with a log line saying why.
++// dvbridge.enginevideo, or KODI_ENGINE_VIDEO=1, unless the output mode is Off: the engine shows
++// SDR videos (EngineSDROutput) and, where the TV takes HDR10, HDR10 ones (EngineHDR10Output). A
++// video or setting it does not take plays through Kodi's renderer, with a log line saying why.
+ bool EngineVideo();
+ bool EngineSDROutput();
+ bool EngineHDR10Output();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 3b3281e595..64ca9c9b26 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -1489,11 +1489,7 @@ bool DVBRIDGE::PlainSourceOutput(bool hlg)
+ 
+ bool DVBRIDGE::EngineVideo()
+ {
+-  static const bool forced = [] {
+-    const char* value = std::getenv("KODI_ENGINE_VIDEO");
+-    return value && std::strcmp(value, "1") == 0;
+-  }();
+-  return forced || playbackEngineVideo.load();
++  return playbackEngineVideo.load();
+ }
+ 
+ bool DVBRIDGE::EngineSDROutput()

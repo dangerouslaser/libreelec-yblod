@@ -59,6 +59,7 @@ A new patch takes the next free number in its range.
 | `yblod-engine/patches/kodi/kodi-9968-dv-gui-raster-share-failure-step.patch` | Dolby Vision: the GUI raster sharing warning names the step that failed and its value (logging only) | +57 / -7 |
 | `yblod-engine/patches/kodi/kodi-9969-dv-hdr10plus-one-mode-change.patch` | Dolby Vision: an HDR10+ video that plays as Dolby Vision starts with one HDMI mode change (the demuxer finds HDR10+ in the first video packet, the player then starts the video as a Dolby Vision one) | +180 / -1 |
 | `yblod-engine/patches/kodi/kodi-9970-dv-sdr-and-hdr10-videos-through-the-engine.patch` | Dolby Vision: SDR and HDR10 videos through the engine (dvbridge.enginevideo, off by default): SDR videos through the SDR output as they are, HDR10 and HDR10+ videos as HDR10 with their own signal where the TV takes HDR10 through the tunnel; strings 45189 and 45190 | +359 / -31 |
+| `yblod-engine/patches/kodi/kodi-9971-dv-output-mode-off-keeps-videos-off-the-engine.patch` | Dolby Vision: with Output mode Off no SDR or HDR10 video goes through the engine, whatever dvbridge.enginevideo or `KODI_ENGINE_VIDEO` says; the setting is greyed out then; string 45190 reworded | +20 / -11 |
 | `yblod/patches/kodi/kodi-9990-variable-refresh-rate.patch` | windowing: variable refresh rate (FreeSync) for refresh rate changes | +251 / -2 |
 
 The patches up to `kodi-9957` and `kodi-9990` add the 10538 lines and remove
@@ -71,7 +72,8 @@ written without touching the earlier files. `kodi-9909` and `kodi-9958` to
 ([OUTPUT-MODES.md](../../yblod-engine/docs/intel-dv/OUTPUT-MODES.md#convert-to-sdr)),
 9961 and 9962 a refused title and the video OSD's output choice, which
 took effect only with kodi-9967. `kodi-9910` and `kodi-9963` to `kodi-9968`
-came after 0.5.1, `kodi-9969` after 0.6.0, `kodi-9970` after 0.6.1.
+came after 0.5.1, `kodi-9969` after 0.6.0, `kodi-9970` after 0.6.1,
+`kodi-9971` after 0.6.2.
 
 The three Dolby Vision patches of the SDR output change lines that 9950 to
 9957 added (132 of them); with them and 9909 the series was +11205 / -110
