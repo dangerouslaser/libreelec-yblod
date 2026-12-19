@@ -21,9 +21,7 @@ has shown the title (a video setting changed during playback), these
 restart the title where it is through Kodi's renderer, as a refused
 title does.
 
-With the setting off, routing is as before, and so it is with the
-Dolby Vision output mode Off, whatever the setting or KODI_ENGINE_VIDEO
-says (the setting is greyed out then). Needs the engine's
+With the setting off, routing is as before. Needs the engine's
 dvvk_sdr_to_dovi, DVVK_SDR_VIDEO and dvvk_hdr10_flags (yblod-engine-vk
 after PR #44); without them every video plays as before. Strings 45189
 and 45190.
@@ -31,11 +29,11 @@ and 45190.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../resources/strings.po                      |  10 ++
- system/settings/settings.xml                  |   8 +
+ system/settings/settings.xml                  |   5 +
  .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   | 139 +++++++++++++++++-
  .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |   7 +
  .../DVDCodecs/Video/DVHDR10PlusToDovi.h       |  19 ++-
- .../DVDCodecs/Video/DVOutputSettings.h        |  18 +++
+ .../DVDCodecs/Video/DVOutputSettings.h        |   8 +
  .../DVDCodecs/Video/DVPlaybackPolicy.h        |  24 ++-
  .../VideoRenderers/DVBridgeGLES.cpp           |   4 +-
  .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   2 +
@@ -44,12 +42,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../HwDecRender/RendererVAAPIGLES.cpp         |  14 ++
  .../HwDecRender/RendererVAAPIGLES.h           |   4 +
  .../VideoPlayer/VideoRenderers/source_input.h |   7 +-
- .../windowing/gbm/WinSystemGbmGLESContext.cpp |  68 ++++++++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  72 ++++++++-
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   5 +-
- 16 files changed, 368 insertions(+), 31 deletions(-)
+ 16 files changed, 359 insertions(+), 31 deletions(-)
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index b2cd5e3e52..1397173be2 100644
+index b2cd5e3e52..587d9602cf 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
 @@ -26710,3 +26710,13 @@ msgstr ""
@@ -64,22 +62,19 @@ index b2cd5e3e52..1397173be2 100644
 +
 +#: system/settings/settings.xml
 +msgctxt "#45190"
-+msgid "New and off by default. On: SDR videos, and HDR10 and HDR10+ videos on a TV that takes HDR10, are shown by the Vulkan engine that shows Dolby Vision instead of Kodi's own renderer. A video with a zoom, view mode, brightness, contrast, scaling method other than bilinear or rotation set, an HLG video, and one the engine cannot take play through Kodi's renderer as before. With Output mode Off, every video plays through Kodi's renderer. Applies to the next video."
++msgid "New and off by default. On: SDR videos, and HDR10 and HDR10+ videos on a TV that takes HDR10, are shown by the Vulkan engine that shows Dolby Vision instead of Kodi's own renderer. A video with a zoom, view mode, brightness, contrast, scaling method other than bilinear or rotation set, an HLG video, and one the engine cannot take play through Kodi's renderer as before. Applies to the next video."
 +msgstr ""
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index 8f14af6337..d2b93c8a0a 100755
+index 8f14af6337..bf79b579fb 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
-@@ -539,6 +539,14 @@
+@@ -539,6 +539,11 @@
            </dependencies>
            <control type="spinner" format="string" />
          </setting>
 +        <setting id="dvbridge.enginevideo" type="boolean" label="45189" help="45190">
 +          <level>1</level>
 +          <default>false</default>
-+          <dependencies>
-+            <dependency type="enable" setting="dvbridge.outputmode" operator="!is">2</dependency>
-+          </dependencies>
 +          <control type="toggle" />
 +        </setting>
          <setting id="dvbridge.hdr10plussources" type="integer" label="45121" help="45122">
@@ -344,19 +339,10 @@ index e818ba70a6..faa38d4e0f 100644
  {
    return Function() != nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h
-index 77e87c0a91..97cd1e5c8b 100644
+index 77e87c0a91..b86daa200b 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h
-@@ -8,6 +8,8 @@
- #include "utils/log.h"
- #include <atomic>
- #include <cstdint>
-+#include <cstdlib>
-+#include <cstring>
- #include <mutex>
- #include <string>
- 
-@@ -55,6 +57,9 @@ inline std::atomic<bool> pictureSDRBT2020{false};
+@@ -55,6 +55,9 @@ inline std::atomic<bool> pictureSDRBT2020{false};
  // it for the output it begins (OutputMode HDR10 where the connector has it)
  // and clears it at the end; the engine reads it for every frame.
  inline std::atomic<bool> playbackTunnelHDR10{false};
@@ -366,35 +352,27 @@ index 77e87c0a91..97cd1e5c8b 100644
  
  // Dolby Vision -> HDR10+ (OutputMode HDR10Plus): the tunnel's HDR10 output
  // (playbackTunnelHDR10 is set too) with the engine in DVVK_OUTPUT_HDR10PLUS and
-@@ -115,6 +120,11 @@ inline std::atomic<bool> playbackHDR10PlusToDV{false};
+@@ -115,6 +118,10 @@ inline std::atomic<bool> playbackHDR10PlusToDV{false};
  // output where Kodi would tone-map them (true), or left to Kodi's tone mapping.
  inline std::atomic<bool> playbackHDRSourcesSDR{true};
  
 +// Settings > Player > Dolby Vision > SDR and HDR10 videos through the engine
-+// (dvbridge.enginevideo) or KODI_ENGINE_VIDEO=1, latched per video (DVBRIDGE::EngineVideo).
-+// Output mode Off keeps every video on Kodi's renderer whatever these say.
++// (dvbridge.enginevideo), latched per video (DVBRIDGE::EngineVideo).
 +inline std::atomic<bool> playbackEngineVideo{false};
 +
  // The video OSD's Output mode (CGUIDialogVideoSettings, during playback): another output for
  // the playing title alone, applied over the settings above when that title's playback is
  // prepared (SelectOutputSettings) and forgotten when playback stops. The settings are not
-@@ -362,6 +372,14 @@ inline void SelectOutputSettings(const std::string& path)
+@@ -362,6 +369,7 @@ inline void SelectOutputSettings(const std::string& path)
    playbackFallback.store(!settings || settings->GetBool("dvbridge.outputfallback"));
    playbackHDR10PlusToDV.store(settings && settings->GetInt("dvbridge.hdr10plussources") == 1);
    playbackHDRSourcesSDR.store(!settings || settings->GetInt("dvbridge.sdrsources") == 0);
-+  const char* forced = std::getenv("KODI_ENGINE_VIDEO");
-+  const bool engineVideo = (forced && std::strcmp(forced, "1") == 0) ||
-+                           (settings && settings->GetBool("dvbridge.enginevideo"));
-+  const bool off = mode == static_cast<int>(OutputMode::Disabled);
-+  playbackEngineVideo.store(engineVideo && !off);
-+  if (engineVideo && off)
-+    CLog::Log(LOGINFO,
-+              "Engine video: the output mode is Off: this title plays through Kodi's renderer");
++  playbackEngineVideo.store(settings && settings->GetBool("dvbridge.enginevideo"));
    playbackHDR10ToDV.store(false);
    playbackPlainSDR.store(false);
    playbackSourceHDR10Plus.store(false);
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
-index e4fe7aa7f2..08da794f8c 100644
+index e4fe7aa7f2..3a56a18b49 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
 @@ -2,6 +2,7 @@
@@ -424,9 +402,9 @@ index e4fe7aa7f2..08da794f8c 100644
  // HDR10, HDR10+ and HLG videos are shown by the SDR output here (the window's
  // PlainSourceSDR): the display is one Kodi would tone-map this video for (hlg: an HLG one).
  bool PlainSourceOutput(bool hlg);
-+// dvbridge.enginevideo, or KODI_ENGINE_VIDEO=1, unless the output mode is Off: the engine shows
-+// SDR videos (EngineSDROutput) and, where the TV takes HDR10, HDR10 ones (EngineHDR10Output). A
-+// video or setting it does not take plays through Kodi's renderer, with a log line saying why.
++// dvbridge.enginevideo, or KODI_ENGINE_VIDEO=1: the engine shows SDR videos (EngineSDROutput) and, where the TV takes
++// HDR10, HDR10 ones (EngineHDR10Output). A video or setting it does not take plays through
++// Kodi's renderer, with a log line saying why.
 +bool EngineVideo();
 +bool EngineSDROutput();
 +bool EngineHDR10Output();
@@ -716,7 +694,7 @@ index 7b73cdd628..73624237bd 100644
  typedef struct {uint32_t size,format,bit_depth,transfer;} dv_source_input;
  #endif
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index 717614b64d..64ca9c9b26 100644
+index 717614b64d..3b3281e595 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -61,6 +61,7 @@ extern "C"
@@ -745,13 +723,17 @@ index 717614b64d..64ca9c9b26 100644
    return DVBRIDGE::Eligible(available, available, source, software, interlaced, stereo);
  }
  } // namespace
-@@ -1483,6 +1487,49 @@ bool DVBRIDGE::PlainSourceOutput(bool hlg)
+@@ -1483,6 +1487,53 @@ bool DVBRIDGE::PlainSourceOutput(bool hlg)
    return window && window->PlainSourceSDR(hlg) && CDVPrivateVulkan::Usable();
  }
  
 +bool DVBRIDGE::EngineVideo()
 +{
-+  return playbackEngineVideo.load();
++  static const bool forced = [] {
++    const char* value = std::getenv("KODI_ENGINE_VIDEO");
++    return value && std::strcmp(value, "1") == 0;
++  }();
++  return forced || playbackEngineVideo.load();
 +}
 +
 +bool DVBRIDGE::EngineSDROutput()
@@ -795,7 +777,7 @@ index 717614b64d..64ca9c9b26 100644
  bool DVBRIDGE::DolbyVisionOutput()
  {
    auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
-@@ -1933,7 +1980,9 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+@@ -1933,7 +1984,9 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
    // An output already begun stays what it is; a new one is the video's (DVOutput; the SDR
    // output for a video without Dolby Vision). The tunnel is 3840x2160; SDR output takes
    // the mode's size where the engine does.
@@ -806,7 +788,7 @@ index 717614b64d..64ca9c9b26 100644
    const bool sdr = m_dvState.Captured() ? !m_dvState.Tunnel()
                                          : output == DVBRIDGE::OutputMode::SDR;
    const auto sized = [](int value) { return value >= 64 && value <= 4096 && value % 4 == 0; };
-@@ -1962,7 +2011,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+@@ -1962,7 +2015,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
      ReportFallback(DVBRIDGE::playbackMode.load(), output);
    // SDR output: the engine converts, the scanout is an ordinary picture (BT.2020 where asked
    // for and the link has it).
@@ -815,7 +797,7 @@ index 717614b64d..64ca9c9b26 100644
    DVBRIDGE::playbackSDRBT2020.store(bt2020);
    m_dvSDRBT2020Failures = 0;
    if (DVBRIDGE::playbackSDR.exchange(sdr) != sdr && sdr)
-@@ -1980,9 +2029,11 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+@@ -1980,9 +2033,11 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
      CLog::Log(LOGINFO, "DVBridge output: player-led Dolby Vision through the tunnel (Vulkan "
                "engine, DVBRIDGE_TUNNEL_FORMAT lldv, {} useful bits)", lldvTarget.bits);
    // HDR10 through the tunnel is the tunnel's output with the engine in HDR10.
@@ -829,7 +811,7 @@ index 717614b64d..64ca9c9b26 100644
                                 DVBRIDGE::playbackMode.load() == DVBRIDGE::OutputMode::HDR10Plus &&
                                 SupportsTunnelHDR10Plus();
    DVBRIDGE::playbackHDR10PlusFlags.store(
-@@ -2004,7 +2055,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+@@ -2004,7 +2059,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
  bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
  {
    m_dvVideo = picture != nullptr;
@@ -838,7 +820,7 @@ index 717614b64d..64ca9c9b26 100644
    if (picture)
    {
      CDVPrivateVulkan::VideoConfigured();
-@@ -2113,6 +2164,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge()
+@@ -2113,6 +2168,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge()
    DVBRIDGE::playbackSDR.store(false);
    DVBRIDGE::playbackSDRBT2020.store(false);
    DVBRIDGE::playbackTunnelHDR10.store(false);
