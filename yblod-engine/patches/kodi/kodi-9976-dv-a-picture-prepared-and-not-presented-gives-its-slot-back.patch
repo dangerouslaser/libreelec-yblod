@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sun, 20 Dec 2026 12:29:26 -0500
+Subject: [PATCH] Dolby Vision: a picture prepared and not presented gives its
+ slot back
+
+Prepare cleared the flag of a picture still waiting for its commit, but
+not its scanout slot, which only a commit's report frees. A second
+prepare before the present therefore left that slot ready for good:
+every later picture found no slot, Prepare refused it without a log
+line, and the video stood still until the stop.
+
+From the code, this is reached with the GUI's stereoscopic 3D mode on
+and "Disable stereoscopic 3D mode when playback ended" off: a 2D video
+then plays in that mode, the windows are rendered once per eye, and the
+picture is prepared twice before the frame is presented. It was found,
+and the fix checked on a box, in a fork whose main loop prepared twice
+under its own windows; the stereoscopic case has not been reproduced.
+
+The slot is now committed as refused, as a failed commit does, and a
+picture that finds no slot is logged with the slots' state.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../VideoRenderers/DVPrivateScanout.h            |  1 +
+ .../VideoRenderers/DVPrivateSource.cpp           | 16 +++++++++++++++-
+ .../VideoPlayer/VideoRenderers/DVPrivateSource.h |  2 ++
+ 3 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h
+index b05d339465..fba7b23105 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h
+@@ -42,6 +42,7 @@ public:
+   // picture has to carry a metadata refresh.
+   int Front() const { return m_slots.queued >= 0 ? m_slots.queued : m_slots.current; }
+   bool NextRefresh() const { return m_slots.refresh != 0; }
++  const dv_scanout_slots& Slots() const { return m_slots; }
+ private:
+   dv_scanout_slots m_slots{};
+   dv_scanout_lease m_lease{};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
+index 34ab9177dc..c1c7e5e538 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
+@@ -328,7 +328,15 @@ int CDVPrivateSource::Prepare(void* display, unsigned surface, CVideoBuffer* own
+                               size_t size, int64_t pts, const dv_source_geometry& geometry, const dv_source_input& input,
+                               const DVPrivateOverlay* overlay, uint64_t sequence, bool mayHold)
+ {
+-  m_ready = false;
++  // A picture prepared and never presented gives its slot back, as a refused commit does:
++  // left ready, it would keep every later picture from a slot.
++  if (m_ready)
++  {
++    if (++m_unpresented <= 3 || m_unpresented % 600 == 0)
++      CLog::Log(LOGWARNING, "Private source: pts={} was prepared and not presented ({} so far)",
++                m_preparedPts, m_unpresented);
++    Presented(false, false);
++  }
+   if (m_unsafe) return -1;
+   SettleFlip();
+   // Done Vulkan frames give their surfaces back; at most two stay in flight.
+@@ -377,6 +385,12 @@ int CDVPrivateSource::Prepare(void* display, unsigned surface, CVideoBuffer* own
+   const auto started = std::chrono::steady_clock::now();
+   if (!m_scanout->Begin(m_serial + 1, pts))
+   {
++    const dv_scanout_slots& slots = m_scanout->Slots();
++    if (++m_noSlot <= 3 || m_noSlot % 600 == 0)
++      CLog::Log(LOGERROR, "Private source: no scanout slot for pts={} ({} so far): writing={} "
++                "ready={} queued={} current={} quarantined={}",
++                pts, m_noSlot, slots.writing, slots.ready, slots.queued, slots.current,
++                slots.quarantined);
+     ReleaseInputs();
+     return -1;
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h
+index 8cf7219b2f..8ec70540ff 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h
+@@ -101,6 +101,8 @@ private:
+     int slot{-1};
+   } m_shown, m_preparing;
+   uint64_t m_held{0};
++  uint64_t m_unpresented{0};
++  uint64_t m_noSlot{0};
+   // Pictures the engine did not take since it last took one, from the first one's pts
+   // (CDVPrivateVulkan::TitleRefused).
+   unsigned m_refused{0};
+-- 
+2.53.0
+
