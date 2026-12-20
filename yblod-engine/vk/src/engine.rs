@@ -46,6 +46,9 @@ pub struct FrameIn<'a> {
     pub desktop: bool,
     /// The lean pass (submit_lean), into an output image.
     pub lean: bool,
+    /// No picture: an empty active area (the source's black under the
+    /// overlay), the base layer only.
+    pub no_picture: bool,
 }
 
 pub struct Output {
@@ -2945,13 +2948,14 @@ impl Engine {
         }
         let geometry =
             [plan_in.x, plan_in.y, plan_in.dw, plan_in.dh, plan_in.cb1_contract, plan_in.el_scaler];
-        // A picture shown below 3/4 of its size (a preview box): the base layer
-        // only (the FEL-off route; its residual can't be seen that small, and its
-        // reconstruction is most of a FEL frame's cost).
-        if plan_in.dw != 0
-            && plan_in.dh != 0
-            && 4 * plan_in.dw < 3 * plan_in.width
-            && 4 * plan_in.dh < 3 * plan_in.height
+        // A picture shown below 3/4 of its size (a preview box), or not at all:
+        // the base layer only (the FEL-off route; its residual can't be seen that
+        // small, and its reconstruction is most of a FEL frame's cost).
+        if f.no_picture
+            || plan_in.dw != 0
+                && plan_in.dh != 0
+                && 4 * plan_in.dw < 3 * plan_in.width
+                && 4 * plan_in.dh < 3 * plan_in.height
         {
             plan_in.fel = 0;
         }
@@ -2979,6 +2983,9 @@ impl Engine {
         self.last_plan_ms = plan_start.elapsed().as_secs_f64() * 1e3;
         if status != 0 {
             return Ok(status);
+        }
+        if f.no_picture {
+            self.plan.active = [0; 4];
         }
         self.dm_status = self.plan.dm_status;
         // HDR10 output: the frame's mapping (a stream it can't map is refused,

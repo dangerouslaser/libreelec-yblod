@@ -130,6 +130,9 @@
  *                        cb1_hdr10plus_dovi_describe refuses that)
  *     --hdr10plus-v0     HDR10+ application version 0 (default 1)
  *     --no-l2            L2 trims left out of the metadata
+ *     --no-picture       the frames without their picture
+ *                        (DVVK_FRAME_NO_PICTURE): the source's black under
+ *                        the overlay
  *     --dump FILE        the last picture's XRGB8888 bytes
  *     --dump-at N[,M..]  dump picture N instead of the last; with several,
  *                        picture N goes to FILE.N
@@ -572,6 +575,7 @@ static void sleep_until(double t_ms)
 int main(int argc, char **argv)
 {
     int frames = 240, fel = 1, scaler = DVVK_EL_ANNEXB, have_dest = 0, desktop = 0, fp16 = 0, cb1 = 0, flip = 0;
+    int no_picture = 0;
     unsigned cm4 = 0, cm4_trigger = 0, cm4_headroom = 20, tv_peak = 0, no_l2 = 0, output = DVVK_OUTPUT_DV;
     int hdr10plus_v0 = 0, upscaler = DVVK_SCALER_BILINEAR, scaler_from = 0, have_view = 0, view_from = 0,
         view_every = 0, overlay_from = 0, have_view_dest = 0;
@@ -769,6 +773,8 @@ int main(int argc, char **argv)
             hdr10plus_v0 = 1;
         else if (!strcmp(argv[i], "--no-l2"))
             no_l2 = 1;
+        else if (!strcmp(argv[i], "--no-picture"))
+            no_picture = 1;
         else if (!strcmp(argv[i], "--cb1"))
             cb1 = 1;
         else if (!strcmp(argv[i], "--desktop"))
@@ -1125,7 +1131,7 @@ int main(int argc, char **argv)
                         .bl_surface = p.bl_surface, .el_surface = has_el ? p.el_surface : 0xffffffffu,
                         .metadata = md_data, .metadata_size = md_size, .output = (uint32_t)slot,
                         .flags = (shows ? DVVK_FRAME_AUTO_OVERLAY : 0) | (desktop ? DVVK_FRAME_DESKTOP : 0) |
-                                 (lean ? DVVK_FRAME_LEAN : 0)};
+                                 (lean ? DVVK_FRAME_LEAN : 0) | (no_picture ? DVVK_FRAME_NO_PICTURE : 0)};
         memcpy(f.plan.rgb_to_lms, rgb_to_lms, sizeof(rgb_to_lms));
         packet_id = (packet_id + 1) & 0xf;
         ov_before = shows;
