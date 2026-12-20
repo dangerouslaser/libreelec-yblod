@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sun, 20 Dec 2026 06:23:12 -0500
+Subject: [PATCH] Dolby Vision: SDR and HDR10 videos through the engine's lean
+ pass
+
+The lean pass draws an SDR or HDR10 video shown as it is in one fragment
+pass into the slot's output image, at a fraction of the full pass's GPU
+time. Render asks for it where Kodi allows it (not under the Master
+Reference contract) and sends a frame the engine refuses through the
+full pass into the slot's buffer, without asking again until something
+the refusal may come from changes. The scanout commits whichever of
+the two the slot's last picture went into. The pass is logged when it
+changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../VideoRenderers/DVPrivateScanout.cpp       |  8 +++-
+ .../VideoRenderers/DVPrivateScanout.h         |  9 +++-
+ .../VideoRenderers/DVPrivateSource.cpp        |  3 +-
+ .../VideoRenderers/DVPrivateVulkan.cpp        | 47 ++++++++++++++++++-
+ .../VideoRenderers/DVPrivateVulkan.h          | 25 +++++++++-
+ 5 files changed, 85 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.cpp
+index a8a75fb2b1..cc99fb4194 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.cpp
+@@ -45,8 +45,12 @@ void CDVPrivateScanout::CloseImages()
+ }
+ bool CDVPrivateScanout::Begin(uint64_t frame, int64_t pts)
+ { return m_initialized && dv_scanout_slots_acquire(&m_slots,{frame,pts},&m_lease) == 0; }
+-bool CDVPrivateScanout::Written(dv_scanout_outcome outcome)
+-{ return m_initialized && dv_scanout_slots_written(&m_slots,&m_lease,outcome) == 0; }
++bool CDVPrivateScanout::Written(dv_scanout_outcome outcome, bool image)
++{
++  if (!m_initialized || dv_scanout_slots_written(&m_slots,&m_lease,outcome) != 0) return false;
++  if (outcome == DV_SCANOUT_ACCEPTED) m_drewImage[m_lease.slot] = image;
++  return true;
++}
+ bool CDVPrivateScanout::Presented(bool success)
+ { return m_initialized && dv_scanout_slots_committed(&m_slots,&m_lease,success ? DV_SCANOUT_ACCEPTED : DV_SCANOUT_REJECTED) == 0; }
+ bool CDVPrivateScanout::Queued()
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h
+index 38981dfd57..4a45388e78 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h
+@@ -26,7 +26,8 @@ public:
+   unsigned Width() const { return m_width; }
+   unsigned Height() const { return m_height; }
+   bool Begin(uint64_t frame, int64_t pts);
+-  bool Written(dv_scanout_outcome outcome);
++  // image: the engine wrote the slot's image, not its buffer.
++  bool Written(dv_scanout_outcome outcome, bool image = false);
+   bool Presented(bool success);
+   // The display took the ready buffer without waiting for its flip.
+   bool Queued();
+@@ -45,7 +46,10 @@ public:
+   unsigned Slot() const { return m_lease.slot; }
+   unsigned Packet() const { return m_lease.packet_id; }
+   bool Refresh() const { return m_lease.refresh != 0; }
+-  gbm_bo* ReadyBuffer() const { return m_slots.ready ? m_bo[m_lease.slot] : nullptr; }
++  gbm_bo* ReadyBuffer() const
++  {
++    return !m_slots.ready ? nullptr : m_drewImage[m_lease.slot] ? m_image[m_lease.slot] : m_bo[m_lease.slot];
++  }
+   // The slot of the newest picture the display has taken: the queued one, else
+   // the one on screen (-1: none of these buffers); and whether the next
+   // picture has to carry a metadata refresh.
+@@ -60,4 +64,5 @@ private:
+   unsigned m_width{0}, m_height{0};
+   gbm_bo* m_bo[kMaxBuffers]{};
+   gbm_bo* m_image[kMaxBuffers]{};
++  bool m_drewImage[kMaxBuffers]{};
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
+index 7518ae6866..db3f4556c2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
+@@ -485,7 +485,8 @@ int CDVPrivateSource::Prepare(void* display, unsigned surface, CVideoBuffer* own
+   }
+   else
+     ReleaseInputs();
+-  if (!m_scanout->Written(result == 0 ? DV_SCANOUT_ACCEPTED : DV_SCANOUT_REJECTED))
++  if (!m_scanout->Written(result == 0 ? DV_SCANOUT_ACCEPTED : DV_SCANOUT_REJECTED,
++                          result == 0 && m_vulkan->DrewImage()))
+   {
+     m_unsafe = true;
+     return -1;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+index 963a14dc00..325d6d463d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+@@ -1114,6 +1114,8 @@ int CDVPrivateVulkan::SetOutputImages(gbm_bo* const* images, unsigned count, uns
+     if (result != 0)
+       return result;
+   }
++  m_images = true;
++  m_imagesFirst = first;
+   return 0;
+ }
+ 
+@@ -1389,7 +1391,49 @@ int CDVPrivateVulkan::Render(unsigned slot, unsigned blSurface, unsigned elSurfa
+        m_outputHDR10Source != DVBRIDGE::playbackHDR10Source.load()) ||
+       (m_outputMode == DVVK_OUTPUT_SDR && m_outputBT2020 != DVBRIDGE::playbackSDRBT2020.load()))
+     return -1;
+-  const int result = m_submit(m_engine, &frame, &ticket);
++  const LeanState state{m_view,
++                        m_scaler,
++                        m_outputMode,
++                        m_guiShown,
++                        m_guiDirect,
++                        m_guiShown ? m_gui.dmabufModifier : 0,
++                        geometry.width,
++                        geometry.height,
++                        input.format,
++                        input.transfer};
++  if (m_leanRefused && !(*m_leanRefused == state))
++    m_leanRefused.reset();
++  const char* full = !(m_outputMode == DVVK_OUTPUT_SDR && m_outputSDR) &&
++                             !(m_outputMode == DVVK_OUTPUT_HDR10 && m_outputHDR10Source)
++                         ? "not an SDR or HDR10 video shown as it is"
++                     : cb1        ? "unscaled, under the Master Reference contract"
++                     : m_leanRefused ? "the engine's refusal"
++                                     : nullptr;
++  int result = -2;
++  m_drewImage = false;
++  if (m_images && !full)
++  {
++    frame.flags |= DVVK_FRAME_LEAN;
++    frame.output = m_imagesFirst + slot;
++    result = m_submit(m_engine, &frame, &ticket);
++    m_drewImage = result == 0;
++    if (result == -2)
++    {
++      m_leanRefused = state;
++      full = "the engine's refusal";
++      frame.flags &= ~DVVK_FRAME_LEAN;
++      frame.output = slot;
++    }
++  }
++  if (!m_images || full)
++    result = m_submit(m_engine, &frame, &ticket);
++  if (m_images && result == 0)
++  {
++    const std::string pass = full ? std::string("full: ") + full : "lean";
++    if (pass != m_pass)
++      CLog::Log(LOGINFO, "Engine pass: {} (pts={})", pass, pts);
++    m_pass = pass;
++  }
+   if (result == 0)
+   {
+     DVBRIDGE::pictureSDRBT2020.store(m_outputMode == DVVK_OUTPUT_SDR && m_outputBT2020);
+@@ -1424,6 +1468,7 @@ int CDVPrivateVulkan::Render(unsigned slot, unsigned blSurface, unsigned elSurfa
+   m_last.overlay = m_guiShown;
+   m_last.frame = frame;
+   m_last.frame.metadata = nullptr;
++  m_last.frame.flags &= ~DVVK_FRAME_LEAN;
+   m_last.metadata.assign(static_cast<const unsigned char*>(metadata),
+                          static_cast<const unsigned char*>(metadata) + size);
+   m_last.outputMode = m_outputMode;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+index efcd07f992..ce1c35bf31 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+@@ -14,6 +14,7 @@
+ #endif
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -95,7 +96,10 @@ public:
+                   unsigned count, bool masterReference);
+   /* 0 the picture is in the slot (submitted; Ticket() names it); -2 not this
+    * engine's frame (ordinary picture); -8 the engine or a wait failed
+-   * (outputs uncertain); other negative: rejected, nothing written. */
++   * (outputs uncertain); other negative: rejected, nothing written.
++   * An SDR or HDR10 video shown as it is goes to the slot's output image
++   * through the lean pass (DVVK_FRAME_LEAN) where the engine takes it
++   * (DrewImage()), else to the slot's buffer. */
+   int Render(unsigned slot, unsigned blSurface, unsigned elSurface, const void* metadata,
+              size_t size, int64_t pts, const dv_source_geometry& geometry,
+              const dv_source_input& input, unsigned packet, bool refresh,
+@@ -119,6 +123,7 @@ public:
+                bool refresh, const DVPrivateOverlay* overlay) const;
+   /* The view of the next pictures Render() and Repeats() see. */
+   void SetView(const DVPictureView& view) { m_view = view; }
++  bool DrewImage() const { return m_drewImage; }
+   bool Async() const { return m_async; }
+   uint64_t Ticket() const { return m_ticket; }
+   /* 1 frame `ticket` is complete (its error flags logged), 0 still running
+@@ -171,6 +176,24 @@ private:
+   decltype(&dvvk_set_scaler) m_setScaler{nullptr};             // optional (the upscaler)
+   decltype(&dvvk_set_view) m_setView{nullptr};                 // optional (crop, brightness)
+   decltype(&dvvk_set_output_image) m_setOutputImage{nullptr};  // optional (the lean pass)
++  // Output images (SetOutputImages) at engine slots m_imagesFirst + slot. m_pass: the pass last
++  // logged.
++  bool m_images{false}, m_drewImage{false};
++  unsigned m_imagesFirst{0};
++  std::string m_pass;
++  // What a lean frame depends on that the engine's refusal (-2) may come from: while it is
++  // the same, the lean pass is not asked again.
++  struct LeanState
++  {
++    DVPictureView view;
++    uint32_t scaler, outputMode;
++    bool overlay, overlayDirect;
++    uint64_t overlayModifier;
++    unsigned width, height;
++    uint32_t format, transfer;
++    bool operator==(const LeanState&) const = default;
++  };
++  std::optional<LeanState> m_leanRefused;
+   // The view asked for, and the one the engine has.
+   DVPictureView m_view, m_viewSet;
+   decltype(&dvvk_set_display_primaries) m_setDisplayPrimaries{nullptr}; // optional (LLDV)
+-- 
+2.53.0
+
