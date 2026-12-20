@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sat, 19 Dec 2026 20:52:04 -0500
+Subject: [PATCH] Dolby Vision: SDR videos reach the engine where HDR ones are
+ converted
+
+The engine's video branch was skipped whenever the SDR output's
+conversion of HDR10 or HLG videos, or HDR10 to Dolby Vision, was on for
+this display. Those flags depend on the display and the settings, not on
+the video, so on an SDR display, on an HDR display with Kodi's HDR
+setting off, or without HLG in its EDID, an SDR video never reached the
+engine and no line said so (0.6.2 check, Findings 1). Each conversion now
+only keeps the videos of its own transfer from the engine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp            | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 2b394717c9..f1d9fc5393 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -413,10 +413,14 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   m_dvPlainHLG = plain && DVBRIDGE::PlainSourceOutput(true);
+   m_dvPlainStatic.Reset();
+   m_dvPlainKey.clear();
+-  // The engine's own outputs for the videos the above leave to Kodi.
++  // The engine's own outputs for the videos the above leave to Kodi (each of them converts
++  // the HDR videos of its transfer only).
+   m_dvEngineSDR = m_dvEngineHDR10 = m_dvEngineAttached = false;
+-  if (DVBRIDGE::EngineVideo() && hints.dovi.dv_profile == 0 && !asDolbyVision && !m_dvStaticDV &&
+-      !m_dvPlainPQ && !m_dvPlainHLG)
++  const bool converted = hints.hdrType == StreamHdrType::HDR_TYPE_HLG
++                             ? m_dvPlainHLG
++                             : hints.hdrType != StreamHdrType::HDR_TYPE_NONE &&
++                                   (asDolbyVision || m_dvStaticDV || m_dvPlainPQ);
++  if (DVBRIDGE::EngineVideo() && hints.dovi.dv_profile == 0 && !converted)
+   {
+     const bool sdr = hints.hdrType == StreamHdrType::HDR_TYPE_NONE;
+     const bool hdr10 = hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+-- 
+2.53.0
+

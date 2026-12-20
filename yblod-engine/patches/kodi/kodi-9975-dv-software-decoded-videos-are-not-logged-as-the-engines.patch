@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sat, 19 Dec 2026 20:52:17 -0500
+Subject: [PATCH] Dolby Vision: software-decoded videos are not logged as the
+ engine's
+
+The engine takes VAAPI surfaces only. With hardware decoding off, or a
+stream VAAPI does not decode, the codec still attached the engine's
+metadata and logged "Engine video: an SDR video through the SDR output"
+or "Engine video, HDR10 as it is" while Kodi's renderer showed the video
+(0.6.2 check, Findings 5). Such a video now gets the line that it plays
+through Kodi's renderer because it is decoded in software.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index f1d9fc5393..e890d1d182 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1459,6 +1459,8 @@ void CDVDVideoCodecFFmpeg::AttachEngineVideo(VideoPicture* picture)
+   const auto convert = DVHDR10PlusToDovi::SDRFunction();
+   dvvk_sdr_video video{};
+   const char* refused = DVBRIDGE::EngineVideoRefuses(m_processInfo.GetVideoSettings());
++  if (!refused && !m_pHardware)
++    refused = "it is decoded in software";
+   if (!refused && (picture->iFlags & DVP_FLAG_INTERLACED))
+     refused = "its pictures are interlaced";
+   if (!refused && m_dvEngineSDR)
+@@ -1934,7 +1936,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   }
+   // The SDR output's static metadata for an HDR10 or HLG picture, and for an HDR10+ one whose
+   // title could not be converted; an HDR10 one's as Dolby Vision.
+-  if ((m_dvPlainPQ || m_dvPlainHLG || m_dvStaticDV || m_dvEngineHDR10) &&
++  if ((m_dvPlainPQ || m_dvPlainHLG || m_dvStaticDV || (m_dvEngineHDR10 && m_pHardware)) &&
+       !pVideoPicture->doviMetadata.Data() &&
+       (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+        pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+-- 
+2.53.0
+
