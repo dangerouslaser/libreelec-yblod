@@ -383,6 +383,28 @@ mod tests {
     }
 
     #[test]
+    fn no_picture_metadata() {
+        // A DVVK_FRAME_NO_PICTURE frame as Kodi sends it: desktop mode, the GUI
+        // as the overlay, the base layer only (engine.rs). Static L1 (PQ(0.005),
+        // the 1000-nit mastering peak, midway to the 203-nit white), the film's
+        // trims dropped, its L5 with zero margins, its L9 and L254 as they are.
+        let md = fixture("28yl-p81.0");
+        let fill = |desktop: Option<&PlanDesktop>| {
+            let (mut input, _) = plan_in(false, 3);
+            (input.overlay, input.fel) = (1, 0);
+            let mut plan = Plan::boxed();
+            let mut st = PlanState::new().unwrap();
+            assert_eq!(plan.fill(&input, desktop, &mut st, &md), 0);
+            blocks(&payload_of(&plan))
+        };
+        let film = fill(None);
+        assert!(film.iter().any(|b| b.0 == 3) && film.iter().any(|b| b.0 == 8));
+        let l1: Vec<u8> = [62u16, 3079, 1220].iter().flat_map(|x| x.to_be_bytes()).collect();
+        let want = [(1, l1), (5, vec![0; 8]), (9, vec![0]), (254, vec![0, 2])];
+        assert_eq!(fill(Some(&PlanDesktop::on(None))), want);
+    }
+
+    #[test]
     fn packet_ids() {
         let mut st = PlanState::new().unwrap();
         let id = |st: &mut PlanState, contract: bool, player: u32, dm: &[u8]| unsafe {

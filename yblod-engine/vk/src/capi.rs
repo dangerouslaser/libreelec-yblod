@@ -18,7 +18,7 @@ pub struct DvvkFrame {
     pub metadata: *const u8,
     pub metadata_size: usize,
     pub output: u32,
-    pub flags: u32, // DVVK_FRAME_AUTO_OVERLAY, DVVK_FRAME_DESKTOP, DVVK_FRAME_LEAN
+    pub flags: u32, // DVVK_FRAME_AUTO_OVERLAY, DVVK_FRAME_DESKTOP, DVVK_FRAME_LEAN, DVVK_FRAME_NO_PICTURE
     pub release_wait: u64,
 }
 
@@ -166,6 +166,7 @@ fn frame_in(f: &DvvkFrame) -> Option<FrameIn<'_>> {
         auto_overlay: f.flags & 1 != 0,
         desktop: f.flags & 2 != 0,
         lean: f.flags & 4 != 0,
+        no_picture: f.flags & 8 != 0,
         release_wait: f.release_wait,
     })
 }
@@ -432,6 +433,13 @@ pub unsafe extern "C" fn dvvk_set_display_primaries(
             DVVK_UNSUPPORTED
         }
     })
+}
+
+/// dvvk_frame_flags (optional symbol): the DVVK_FRAME_* flags this library
+/// takes.
+#[no_mangle]
+pub extern "C" fn dvvk_frame_flags() -> u32 {
+    1 | 2 | 4 | 8
 }
 
 /// dvvk_sdr_flags (optional symbol): the DVVK_SDR_* flags this library's

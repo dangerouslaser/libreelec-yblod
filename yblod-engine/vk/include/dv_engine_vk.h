@@ -50,6 +50,15 @@ typedef struct {
  * without the flag into an output buffer. A frame without the flag into an
  * output image: -2. */
 #define DVVK_FRAME_LEAN 4u
+/* No picture: the frame is planned, submitted and fenced as any other, with
+ * its picture, metadata and overlay, but its active area is empty: every
+ * pixel is the source's black under the overlay (a GUI over a video it does
+ * not show), and the FEL is not reconstructed. Only from a library whose
+ * dvvk_frame_flags() has it: an older one ignores it and shows the picture. */
+#define DVVK_FRAME_NO_PICTURE 8u
+/* The DVVK_FRAME_* flags this library takes (an optional symbol; no engine
+ * needed): a library without it takes AUTO_OVERLAY, DESKTOP and LEAN. */
+uint32_t dvvk_frame_flags(void);
 
 typedef struct {
     int32_t x, y;                 /* destination in the canvas */
