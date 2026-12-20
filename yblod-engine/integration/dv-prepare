@@ -14,9 +14,10 @@
 # output's last (Kodi's engine makes those on first use, from this cache):
 # each set is saved before the next, so a run cut short keeps what it made.
 #
-# The marker holds the image (VERSION and BUILD_ID) and the render devices; a
-# new image or GPU makes it run again. If the engine can't start (no Vulkan
-# GPU), it leaves no marker and Kodi builds the cache on first use as before.
+# The marker holds the image (VERSION and BUILD_ID), the render devices and
+# the engine library's checksum; a new image, GPU or library makes it run
+# again. If the engine can't start (no Vulkan GPU), it leaves no marker and
+# Kodi builds the cache on first use as before.
 
 cache="${XDG_CACHE_HOME:-${HOME:-/storage}/.cache}/dv-engine-vk"
 marker="${cache}/.prepared"
@@ -26,6 +27,7 @@ id="${VERSION} ${BUILD_ID}"
 for d in /sys/class/drm/renderD*/device; do
   [ -r "${d}/vendor" ] && id="${id} $(cat "${d}/vendor"):$(cat "${d}/device")"
 done
+id="${id} $(md5sum "${DV_VULKAN_ENGINE_LIBRARY:-/usr/lib/libdv_engine_vk.so.1}" | cut -d' ' -f1)"
 
 if [ -f "${marker}" ] && [ "$(cat "${marker}")" = "${id}" ]; then
   exit 0
