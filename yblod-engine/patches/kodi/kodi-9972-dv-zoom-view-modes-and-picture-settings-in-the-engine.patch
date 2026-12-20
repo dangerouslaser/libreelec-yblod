@@ -1,0 +1,643 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sat, 19 Dec 2026 13:21:44 -0500
+Subject: [PATCH] Dolby Vision: zoom, view modes and picture settings in the
+ engine
+
+An SDR or HDR10 video the engine shows (dvbridge.enginevideo) went back
+to Kodi's renderer as soon as a zoom, a view mode, pixel ratio,
+vertical shift, brightness, contrast or a scaling method other than
+bilinear was set, and the engine never showed a zoom on a Dolby Vision
+video.
+
+The renderer now hands the engine what of the picture its rectangle
+shows (yblod-engine-vk's dvvk_set_view): a destination beyond the
+screen is clipped to it and the source's matching part becomes a crop,
+as Kodi's source rectangle maps to its destination. Brightness and
+contrast go with it as the GLES renderer applies them, and Kodi's
+scaling method picks the engine's nearest upscaler (the soft cubics
+bilinear, the sharp ones FSR 1, Lanczos3, Spline36 and Sinc8 FSR 1 with
+RCAS; linear and auto keep the upscaler settings). All of it is read
+for every picture, so a change applies while the video plays, also
+when paused. Non-linear stretch is linear, as in the GLES renderer.
+
+Only a rotation still sends the video to Kodi's renderer, and an engine
+library without dvvk_set_view sends it there for any setting of the
+view, with a log line saying so. The setting's help text (45190) no
+longer lists the view's settings.
+
+Needs kodi-9971, and yblod-engine-vk's dvvk_view in its header to build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../resources/strings.po                      |  2 +-
+ .../VideoRenderers/DVBridgeGLES.cpp           | 21 +++--
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  7 +-
+ .../VideoRenderers/DVPictureView.h            | 19 ++++
+ .../VideoRenderers/DVPrivateSource.cpp        |  3 +
+ .../VideoRenderers/DVPrivateSource.h          |  4 +
+ .../VideoRenderers/DVPrivateVulkan.cpp        | 86 ++++++++++++++++---
+ .../VideoRenderers/DVPrivateVulkan.h          | 11 +++
+ .../HwDecRender/RendererVAAPIGLES.cpp         | 86 +++++++++++++++++--
+ .../HwDecRender/RendererVAAPIGLES.h           | 11 +++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 23 +++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  2 +-
+ 12 files changed, 236 insertions(+), 39 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/DVPictureView.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 1397173be2..6666928008 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -26718,5 +26718,5 @@ msgstr ""
+ 
+ #: system/settings/settings.xml
+ msgctxt "#45190"
+-msgid "New and off by default. On: SDR videos, and HDR10 and HDR10+ videos on a TV that takes HDR10, are shown by the Vulkan engine that shows Dolby Vision instead of Kodi's own renderer. A video with a zoom, view mode, brightness, contrast, scaling method other than bilinear or rotation set, an HLG video, and one the engine cannot take play through Kodi's renderer as before. With Output mode Off, every video plays through Kodi's renderer. Applies to the next video."
++msgid "New and off by default. On: SDR videos, and HDR10 and HDR10+ videos on a TV that takes HDR10, are shown by the Vulkan engine that shows Dolby Vision instead of Kodi's own renderer. A video with a rotation set, an HLG video, and one the engine cannot take play through Kodi's renderer as before. With Output mode Off, every video plays through Kodi's renderer. Applies to the next video."
+ msgstr ""
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index b4a40aae7c..45d82d94cf 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -131,7 +131,8 @@ bool CDVBridgeGLES::SourceEligible(const Layer& base, const AVFrame* enhancement
+ 
+ bool CDVBridgeGLES::PrepareHardware(const Layer& decoded, const AVFrame* enhancement,
+                                   const CDVMetadataBuffer& metadata, dvbridge_geometry geometry,
+-                                  const DVPrivateOverlay* overlay, bool mayHold)
++                                  const DVPictureView& view, const DVPrivateOverlay* overlay,
++                                  bool mayHold)
+ {
+   m_sourceFrame = m_held = false;
+   m_prepared = m_packed = false;
+@@ -139,9 +140,15 @@ bool CDVBridgeGLES::PrepareHardware(const Layer& decoded, const AVFrame* enhance
+   Layer base = decoded;
+   // The engine scales in multiples of 4: a scaled single-layer picture (1920x1038 to 4K, or
+   // 3834 wide to 3840) leaves out its last 1-3 rows and columns, and its rectangle shrinks
+-  // to match around the same centre. An unscaled picture keeps every row.
+-  if ((geometry.width != base.width || geometry.height != base.height) && !enhancement &&
+-      !base.pairedSiting && base.width > 0 && base.height > 0)
++  // to match around the same centre. An unscaled picture keeps every row. A crop's
++  // rectangle is the renderer's, in multiples of 4 already (and the crop the engine clips).
++  if (view.Cropped() && !enhancement && !base.pairedSiting)
++  {
++    base.width &= ~3;
++    base.height &= ~3;
++  }
++  else if ((geometry.width != base.width || geometry.height != base.height) && !enhancement &&
++           !base.pairedSiting && base.width > 0 && base.height > 0)
+   {
+     const int width = base.width & ~3, height = base.height & ~3;
+     const int dw = static_cast<int>(std::lround(static_cast<double>(geometry.width) * width / base.width)) & ~3;
+@@ -161,12 +168,14 @@ bool CDVBridgeGLES::PrepareHardware(const Layer& decoded, const AVFrame* enhance
+   {
+     if (!m_source) m_source = new CDVPrivateSource;
+     if (!m_wasSource) m_source->Reset();
++    m_source->SetView(view);
+     const dv_source_geometry placement{static_cast<unsigned>(base.width), static_cast<unsigned>(base.height),
+                                        static_cast<unsigned>(m_canvasWidth),
+                                        static_cast<unsigned>(m_canvasHeight),
+                                        static_cast<unsigned>(geometry.x), static_cast<unsigned>(geometry.y),
+-                                       PlaneSiting(VulkanCB1(m_source->MasterReference(), base.width,
+-                                                             base.height, geometry),
++                                       PlaneSiting(!view.Cropped() &&
++                                                       VulkanCB1(m_source->MasterReference(), base.width,
++                                                                 base.height, geometry),
+                                                    enhancement || base.pairedSiting, base.chromaPosition),
+                                        static_cast<unsigned>(geometry.width), static_cast<unsigned>(geometry.height)};
+     const dv_source_input input{sizeof(dv_source_input),
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index c9caf69954..75be79ee06 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
+ #pragma once
+ 
++#include "DVPictureView.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVMetadataBuffer.h"
+ #include "utils/DVBridgeDiagnosticState.h"
+ 
+@@ -61,10 +62,12 @@ public:
+   void SetCanvas(int width, int height);
+   void Reset();
+   // mayHold: when the picture is the one on screen already, nothing is rendered and Held()
+-  // says so; the caller then presents nothing for this refresh.
++  // says so; the caller then presents nothing for this refresh. view: what of the picture
++  // the geometry's rectangle shows, and how.
+   bool PrepareHardware(const Layer& base, const AVFrame* enhancement,
+                        const CDVMetadataBuffer& metadata, dvbridge_geometry geometry,
+-                       const DVPrivateOverlay* overlay, bool mayHold = false);
++                       const DVPictureView& view, const DVPrivateOverlay* overlay,
++                       bool mayHold = false);
+   bool Held() const { return m_held; }
+   // Graphics only (no video): static metadata for a GUI whose white is at whiteNits, then the
+   // transport packed directly from the sRGB GUI texture.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPictureView.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPictureView.h
+new file mode 100644
+index 0000000000..6603d05643
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPictureView.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#pragma once
++
++/* What of a picture the Vulkan engine shows, and how (dvvk_set_view): the
++ * part of the decoded picture the destination rectangle shows (x, y, width,
++ * height in its pixels; width 0: the whole picture), brightness and contrast
++ * as Kodi's GLES renderer applies them (0 and 1: unchanged), and the upscaler
++ * Kodi's scaling method maps to (a DVVK_SCALER_*, or -1: the YBLOD upscaler
++ * settings). */
++struct DVPictureView
++{
++  float crop[4]{};
++  float brightness{0.0f};
++  float contrast{1.0f};
++  int scaler{-1};
++
++  bool Cropped() const { return crop[2] > 0.0f && crop[3] > 0.0f; }
++  bool operator==(const DVPictureView&) const = default;
++};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
+index 3acb55b858..34ab9177dc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
+@@ -346,6 +346,8 @@ int CDVPrivateSource::Prepare(void* display, unsigned surface, CVideoBuffer* own
+   // nothing committed (a pause, or a 24p film on a 60 Hz mode, would otherwise
+   // run the whole pipeline every refresh).
+   static const bool skipRepeats = !EnvIs("DV_PRIVATE_SKIP_REPEATS", "0");
++  if (m_vulkan)
++    m_vulkan->SetView(m_view);
+   if (skipRepeats && mayHold && sequence && m_vulkan && m_scanout && m_shown.valid &&
+       m_shown.sequence == sequence && m_shown.owner == owner && display == m_display &&
+       m_shown.slot == m_scanout->Front() && !m_scanout->NextRefresh() &&
+@@ -385,6 +387,7 @@ int CDVPrivateSource::Prepare(void* display, unsigned surface, CVideoBuffer* own
+   // Whatever comes of it, the engine's last frame is no longer the one on screen.
+   m_shown.valid = m_preparing.valid = false;
+   // The engine waits for the decoder's and the GUI's implicit fences on the GPU.
++  m_vulkan->SetView(m_view);
+   const int result = m_vulkan->Render(m_scanout->Slot(), surface, elSurface, metadata, size, pts,
+                                       geometry, input, packet, refresh, overlay);
+   const auto renderDone = trace ? std::chrono::steady_clock::now() : started;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h
+index abefecfe4c..8cf7219b2f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h
+@@ -7,6 +7,7 @@
+ #include <memory>
+ #include "source_geometry.h"
+ #include "source_input.h"
++#include "DVPictureView.h"
+ #include "DVPrivateOverlay.h"
+ 
+ class CVideoBuffer;
+@@ -33,6 +34,8 @@ public:
+               const dv_source_geometry& geometry, const dv_source_input& input,
+               const DVPrivateOverlay* overlay = nullptr, uint64_t sequence = 0,
+               bool mayHold = false);
++  /* The view of the pictures prepared from here (the engine's dvvk_set_view). */
++  void SetView(const DVPictureView& view) { m_view = view; }
+   bool Close();
+   void Reset();
+   /* The window's commit of the prepared picture. queued: the display took it
+@@ -60,6 +63,7 @@ private:
+   bool HoldPool(CVideoBuffer* owner, const AVFrame* enhancement);
+   void ReleasePool();
+   void* m_display{nullptr};
++  DVPictureView m_view;
+   CDVPrivateScanout* m_scanout{nullptr};
+   CDVPrivateVulkan* m_vulkan{nullptr};
+   CVideoBuffer* m_owner{nullptr};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+index 1d78ba16c1..8f636cf484 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+@@ -22,6 +22,7 @@
+ #include <cstring>
+ #include <mutex>
+ #include <string>
++#include <tuple>
+ 
+ namespace
+ {
+@@ -772,6 +773,26 @@ bool CDVPrivateVulkan::HasScaler()
+   return has;
+ }
+ 
++bool CDVPrivateVulkan::HasView()
++{
++  static std::once_flag probed;
++  static bool has = false;
++  if (!Usable())
++    return false;
++  std::call_once(probed, [] {
++    const char* library = std::getenv("DV_VULKAN_ENGINE_LIBRARY");
++    if (!library || !library[0]) library = DVVK_LIBRARY;
++    void* handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
++    if (!handle)
++      return;
++    has = dlsym(handle, "dvvk_set_view") != nullptr;
++    dlclose(handle);
++    CLog::Log(LOGINFO, "Vulkan engine {}: crop, brightness and contrast {}", library,
++              has ? "available" : "not available");
++  });
++  return has;
++}
++
+ uint32_t CDVPrivateVulkan::TargetFlags()
+ {
+   static std::once_flag probed;
+@@ -882,7 +903,10 @@ void CDVPrivateVulkan::SelectScaler(const dv_source_geometry& geometry)
+ {
+   // 1080p and above: 1920 wide or 1080 high (a 1920x800 film too), as CroqueMr's CB1 sorts them.
+   const bool large = geometry.width >= 1920 || geometry.height >= 1080;
+-  uint32_t& want = large ? m_scalerLarge : m_scalerSmall;
++  // The video's own scaling method, where Kodi's maps to one; else the settings' by tier.
++  const bool own = m_view.scaler >= 0 && m_setScaler;
++  uint32_t chosen = own ? static_cast<uint32_t>(m_view.scaler) : 0;
++  uint32_t& want = own ? chosen : large ? m_scalerLarge : m_scalerSmall;
+   if (want == m_scaler)
+     return;
+   const int result = m_setScaler ? m_setScaler(m_engine, want) : -2;
+@@ -895,8 +919,40 @@ void CDVPrivateVulkan::SelectScaler(const dv_source_geometry& geometry)
+     return;
+   }
+   m_scaler = want;
+-  CLog::Log(LOGINFO, "Vulkan engine upscaler: {} for enlarged pictures of {} sources",
+-            ScalerName(m_scaler), large ? "1080p and larger" : "smaller");
++  if (own)
++    CLog::Log(LOGINFO, "Vulkan engine upscaler: {} for enlarged pictures (the video's scaling method)",
++              ScalerName(m_scaler));
++  else
++    CLog::Log(LOGINFO, "Vulkan engine upscaler: {} for enlarged pictures of {} sources",
++              ScalerName(m_scaler), large ? "1080p and larger" : "smaller");
++}
++
++bool CDVPrivateVulkan::SelectView()
++{
++  const auto shown = [](const DVPictureView& v) {
++    return std::make_tuple(v.crop[0], v.crop[1], v.crop[2], v.crop[3], v.brightness, v.contrast);
++  };
++  if (shown(m_view) == shown(m_viewSet))
++    return true;
++  const dvvk_view view{{m_view.crop[0], m_view.crop[1], m_view.crop[2], m_view.crop[3]},
++                       m_view.brightness, m_view.contrast, {0, 0}};
++  const int result = m_setView ? m_setView(m_engine, &view) : -2;
++  if (result != 0)
++  {
++    if (m_reports < 16)
++    {
++      ++m_reports;
++      CLog::Log(LOGWARNING, "Vulkan engine: this library does not show the view (crop {},{} {}x{}, "
++                "brightness {}, contrast {}): {}", view.crop[0], view.crop[1], view.crop[2],
++                view.crop[3], view.brightness, view.contrast, result);
++    }
++    return false;
++  }
++  m_viewSet = m_view;
++  CLog::Log(LOGINFO, "Vulkan engine view: crop {},{} {}x{}, brightness {}, contrast {}",
++            view.crop[0], view.crop[1], view.crop[2], view.crop[3], view.brightness,
++            view.contrast);
++  return true;
+ }
+ 
+ bool CDVPrivateVulkan::MasterReference()
+@@ -945,6 +1001,9 @@ bool CDVPrivateVulkan::Initialize(void* vaDisplay, int drmFd, gbm_device* device
+   m_hdr10PlusPacket = reinterpret_cast<decltype(m_hdr10PlusPacket)>(dlsym(m_library, "dvvk_hdr10plus_packet"));
+   // A new engine enlarges with bilinear until a picture's tier asks for another method.
+   m_setScaler = reinterpret_cast<decltype(m_setScaler)>(dlsym(m_library, "dvvk_set_scaler"));
++  // A new engine shows the whole picture, unchanged.
++  m_setView = reinterpret_cast<decltype(m_setView)>(dlsym(m_library, "dvvk_set_view"));
++  m_viewSet = {};
+   m_setDisplayPrimaries = reinterpret_cast<decltype(m_setDisplayPrimaries)>(
+       dlsym(m_library, "dvvk_set_display_primaries"));
+   m_hdr10Target = Hdr10Target(m_hdr10TargetMode, m_hdr10TargetName);
+@@ -1093,15 +1152,17 @@ dvvk_frame CDVPrivateVulkan::Frame(unsigned blSurface, unsigned elSurface, const
+                                    const dv_source_input& input, bool refresh,
+                                    const DVPrivateOverlay* overlay) const
+ {
+-  const bool resized = geometry.destination_width &&
+-      (geometry.destination_width != geometry.width || geometry.destination_height != geometry.height);
++  const bool resized = m_view.Cropped() ||
++      (geometry.destination_width &&
++       (geometry.destination_width != geometry.width || geometry.destination_height != geometry.height));
+   dvvk_frame frame{};
+   frame.plan.width = geometry.width;
+   frame.plan.height = geometry.height;
+   frame.plan.x = geometry.x;
+   frame.plan.y = geometry.y;
+-  frame.plan.dw = resized ? geometry.destination_width : 0;
+-  frame.plan.dh = resized ? geometry.destination_height : 0;
++  // (a crop at the picture's own size: its size; no destination is no resize)
++  frame.plan.dw = !resized ? 0 : geometry.destination_width ? geometry.destination_width : geometry.width;
++  frame.plan.dh = !resized ? 0 : geometry.destination_height ? geometry.destination_height : geometry.height;
+   frame.plan.chroma_top_left = geometry.chroma_siting == DV_SOURCE_CHROMA_TOP_LEFT;
+   frame.plan.has_el = elSurface != UINT32_MAX;
+   frame.plan.nv12 = input.format == DV_SOURCE_INPUT_NV12;
+@@ -1144,7 +1205,7 @@ bool CDVPrivateVulkan::Repeats(unsigned blSurface, unsigned elSurface, const voi
+                                const DVPrivateOverlay* overlay) const
+ {
+   if (!m_engine || m_failed || !m_last.valid || overlay || m_last.overlay || m_last.overlayBefore ||
+-      m_outputMode == DVVK_OUTPUT_HDR10PLUS || WantedOutputMode() != m_outputMode ||
++      !(m_view == m_last.view) || m_outputMode == DVVK_OUTPUT_HDR10PLUS || WantedOutputMode() != m_outputMode ||
+       m_last.outputMode != m_outputMode ||
+       (input.transfer == DV_SOURCE_TRANSFER_HLG) != m_outputHLG ||
+       (input.transfer == DV_SOURCE_TRANSFER_SDR) != m_outputSDR ||
+@@ -1259,6 +1320,8 @@ int CDVPrivateVulkan::Render(unsigned slot, unsigned blSurface, unsigned elSurfa
+   m_sourceBits = input.bit_depth;
+   SelectOutputMode();
+   SelectScaler(geometry);
++  if (!SelectView())
++    return -2;
+   // The display's signal is the window's (the tunnel, or an ordinary picture for SDR): a
+   // picture of the other kind is never written, whatever kept the engine from changing.
+   if ((m_outputMode == DVVK_OUTPUT_SDR) != (WantedOutputMode() == DVVK_OUTPUT_SDR) ||
+@@ -1275,8 +1338,10 @@ int CDVPrivateVulkan::Render(unsigned slot, unsigned blSurface, unsigned elSurfa
+     DVBRIDGE::pictureLLDV.store(m_outputMode == DVVK_OUTPUT_LLDV);
+     // The upscaler the engine used (scaler.rs effective): an enlarged picture's, neither side
+     // smaller (a resized plan is never the source's own size).
+-    const bool enlarged = frame.plan.dw && frame.plan.dw >= frame.plan.width &&
+-                          frame.plan.dh >= frame.plan.height;
++    const unsigned shownW = m_view.Cropped() ? std::lround(m_view.crop[2]) : frame.plan.width;
++    const unsigned shownH = m_view.Cropped() ? std::lround(m_view.crop[3]) : frame.plan.height;
++    const bool enlarged = frame.plan.dw && frame.plan.dw >= shownW && frame.plan.dh >= shownH &&
++                          (frame.plan.dw != shownW || frame.plan.dh != shownH);
+     CDVPlaybackInfo::upscaler.store(
+         !enlarged ? 0u
+         : CDVPlaybackInfo::ENLARGED | (m_scaler == DVVK_SCALER_FSR1_RCAS   ? CDVPlaybackInfo::RCAS
+@@ -1304,6 +1369,7 @@ int CDVPrivateVulkan::Render(unsigned slot, unsigned blSurface, unsigned elSurfa
+   m_last.metadata.assign(static_cast<const unsigned char*>(metadata),
+                          static_cast<const unsigned char*>(metadata) + size);
+   m_last.outputMode = m_outputMode;
++  m_last.view = m_view;
+   m_last.valid = true;
+   if (m_dmOptions && m_dmStatus)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+index b196a39fd7..5455051b1d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ #include "source_geometry.h"
+ #include "source_input.h"
++#include "DVPictureView.h"
+ #include "DVPrivateOverlay.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVOutputSettings.h"
+ #include <EGL/egl.h>
+@@ -49,6 +50,8 @@ public:
+   static bool SDRDisplayUsable();
+   /* The library has the upscaler (dvvk_set_scaler, an optional symbol). */
+   static bool HasScaler();
++  /* ... and the view: crop, brightness and contrast (dvvk_set_view, an optional symbol). */
++  static bool HasView();
+   /* The display-target flags the library takes (dvvk_target_flags, an optional
+    * symbol; 0 without it): DVVK_HDR10_TARGET, DVVK_LLDV_10BIT. */
+   static uint32_t TargetFlags();
+@@ -103,6 +106,8 @@ public:
+   bool Repeats(unsigned blSurface, unsigned elSurface, const void* metadata, size_t size,
+                int64_t pts, const dv_source_geometry& geometry, const dv_source_input& input,
+                bool refresh, const DVPrivateOverlay* overlay) const;
++  /* The view of the next pictures Render() and Repeats() see. */
++  void SetView(const DVPictureView& view) { m_view = view; }
+   bool Async() const { return m_async; }
+   uint64_t Ticket() const { return m_ticket; }
+   /* 1 frame `ticket` is complete (its error flags logged), 0 still running
+@@ -129,6 +134,7 @@ private:
+     std::vector<unsigned char> metadata;
+     uint32_t outputMode{DVVK_OUTPUT_DV};
+     bool overlay{false}, overlayBefore{false};
++    DVPictureView view;
+   } m_last;
+   void* m_library{nullptr};
+   dvvk_engine* m_engine{nullptr};
+@@ -152,12 +158,17 @@ private:
+   decltype(&dvvk_output_signal) m_outputSignal{nullptr};       // optional (HDR10 output)
+   decltype(&dvvk_hdr10plus_packet) m_hdr10PlusPacket{nullptr}; // optional (HDR10+ output)
+   decltype(&dvvk_set_scaler) m_setScaler{nullptr};             // optional (the upscaler)
++  decltype(&dvvk_set_view) m_setView{nullptr};                 // optional (crop, brightness)
++  // The view asked for, and the one the engine has.
++  DVPictureView m_view, m_viewSet;
+   decltype(&dvvk_set_display_primaries) m_setDisplayPrimaries{nullptr}; // optional (LLDV)
+   // Picture upscaling (DV_UPSCALER, DV_UPSCALER_SD): the method asked for sources of 1080p and
+   // above and for smaller ones (DVVK_SCALER_*), and the one the engine has.
+   uint32_t m_scalerLarge{DVVK_SCALER_BILINEAR}, m_scalerSmall{DVVK_SCALER_BILINEAR};
+   uint32_t m_scaler{DVVK_SCALER_BILINEAR};
+   void SelectScaler(const dv_source_geometry& geometry);
++  // m_view to the engine (dvvk_set_view): false when it does not take it.
++  bool SelectView();
+   // The output mode the engine has (DVVK_OUTPUT_*): DVBRIDGE::playbackSDR and
+   // playbackTunnelHDR10 for each frame, and the last HDR10 signal logged.
+   uint32_t m_outputMode{DVVK_OUTPUT_DV};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index dbc46cc8fb..af6958cd9f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -22,7 +22,9 @@
+ #ifdef HAVE_DVBRIDGE
+ #include "ServiceBroker.h"
+ #include "windowing/gbm/WinSystemGbmGLESContext.h"
++#include <algorithm>
+ #include <cmath>
++#include <dv-engine-vk/dv_engine_vk.h>
+ #endif
+ 
+ #include <memory>
+@@ -184,6 +186,78 @@ bool CRendererVAAPIGLES::RenderHook(int idx)
+ }
+ 
+ #ifdef HAVE_DVBRIDGE
++namespace
++{
++// Kodi's scaling methods as the engine's upscalers (it has bilinear and FSR 1): -1 the YBLOD
++// upscaler settings; the soft cubics bilinear; the sharp ones FSR 1; the sharpest FSR 1 with
++// RCAS.
++int EngineScaler(ESCALINGMETHOD method)
++{
++  switch (method)
++  {
++    case VS_SCALINGMETHOD_NEAREST:
++    case VS_SCALINGMETHOD_CUBIC_B_SPLINE:
++    case VS_SCALINGMETHOD_CUBIC_MITCHELL:
++      return DVVK_SCALER_BILINEAR;
++    case VS_SCALINGMETHOD_CUBIC_CATMULL:
++    case VS_SCALINGMETHOD_CUBIC_0_075:
++    case VS_SCALINGMETHOD_CUBIC_0_1:
++    case VS_SCALINGMETHOD_LANCZOS2:
++    case VS_SCALINGMETHOD_LANCZOS3_FAST:
++    case VS_SCALINGMETHOD_SPLINE36_FAST:
++      return DVVK_SCALER_FSR1_EASU;
++    case VS_SCALINGMETHOD_LANCZOS3:
++    case VS_SCALINGMETHOD_SPLINE36:
++    case VS_SCALINGMETHOD_SINC8:
++      return DVVK_SCALER_FSR1_RCAS;
++    default:
++      return -1;
++  }
++}
++} // namespace
++
++bool CRendererVAAPIGLES::DVGeometry(dvbridge_geometry& geometry, DVPictureView& view) const
++{
++  view = {};
++  if (m_dvEngineVideo)
++  {
++    view.brightness = m_videoSettings.m_Brightness * 0.01f - 0.5f;
++    view.contrast = m_videoSettings.m_Contrast * 0.02f;
++    view.scaler = EngineScaler(m_videoSettings.m_ScalingMethod);
++  }
++  const CRect& source = m_sourceRect;
++  const CRect& dest = m_destRect;
++  if (source.IsEmpty() || dest.IsEmpty())
++    return false;
++  const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const float width = static_cast<float>(gfx.GetWidth()), height = static_cast<float>(gfx.GetHeight());
++  if (source.x1 == 0 && source.y1 == 0 && source.Width() == m_sourceWidth &&
++      source.Height() == m_sourceHeight && dest.x1 >= 0 && dest.y1 >= 0 && dest.x2 <= width &&
++      dest.y2 <= height)
++  {
++    geometry = {static_cast<int>(m_sourceWidth), static_cast<int>(m_sourceHeight),
++        static_cast<int>(std::lround(dest.x1)), static_cast<int>(std::lround(dest.y1)),
++        static_cast<int>(std::lround(dest.Width())), static_cast<int>(std::lround(dest.Height()))};
++    return true;
++  }
++  // A part of the picture (a zoom, a shift, a rectangle beyond the screen): the rectangle on
++  // the screen, from even pixels in multiples of 4 within it, and exactly the source's part
++  // that falls there.
++  const int x = (static_cast<int>(std::ceil(std::max(dest.x1, 0.0f))) + 1) & ~1;
++  const int y = (static_cast<int>(std::ceil(std::max(dest.y1, 0.0f))) + 1) & ~1;
++  const int w = (static_cast<int>(std::floor(std::min(dest.x2, width))) - x) & ~3;
++  const int h = (static_cast<int>(std::floor(std::min(dest.y2, height))) - y) & ~3;
++  if (w <= 0 || h <= 0)
++    return false;
++  const float sx = source.Width() / dest.Width(), sy = source.Height() / dest.Height();
++  view.crop[0] = source.x1 + (x - dest.x1) * sx;
++  view.crop[1] = source.y1 + (y - dest.y1) * sy;
++  view.crop[2] = w * sx;
++  view.crop[3] = h * sy;
++  geometry = {static_cast<int>(m_sourceWidth), static_cast<int>(m_sourceHeight), x, y, w, h};
++  return true;
++}
++
+ void CRendererVAAPIGLES::CheckEngineVideo() const
+ {
+   if (!m_dvEngineVideo)
+@@ -224,14 +298,12 @@ bool CRendererVAAPIGLES::RenderDVBridge(int idx)
+   layer.sequence = buffer.doviSequence;
+   layer.hlg = picture->DVDPic.doviPlain == DVBRIDGE::PLAIN_HLG;
+   layer.sdr = picture->DVDPic.doviPlain == DVBRIDGE::PLAIN_SDR;
+-  if (m_sourceRect.x1 != 0 || m_sourceRect.y1 != 0 ||
+-      m_sourceRect.Width() != m_sourceWidth || m_sourceRect.Height() != m_sourceHeight)
++  dvbridge_geometry geometry;
++  DVPictureView view;
++  if (!DVGeometry(geometry, view))
+     return false;
+-  dvbridge_geometry geometry{layer.width, layer.height,
+-      static_cast<int>(std::lround(m_destRect.x1)), static_cast<int>(std::lround(m_destRect.y1)),
+-      static_cast<int>(std::lround(m_destRect.Width())),
+-      static_cast<int>(std::lround(m_destRect.Height()))};
+-  return window->RenderDVBridge(layer, buffer.doviEnhancement.get(), buffer.doviMetadata, geometry);
++  return window->RenderDVBridge(layer, buffer.doviEnhancement.get(), buffer.doviMetadata, geometry,
++                                view);
+ }
+ #endif
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+index 98c892c684..7eb45df21b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+@@ -10,6 +10,9 @@
+ 
+ #include "VaapiEGL.h"
+ #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h"
++#ifdef HAVE_DVBRIDGE
++#include "cores/VideoPlayer/VideoRenderers/DVPictureView.h"
++#endif
+ 
+ #include <array>
+ #include <memory>
+@@ -30,6 +33,10 @@ namespace VAAPI
+ class IVaapiWinSystem;
+ }
+ 
++#ifdef HAVE_DVBRIDGE
++struct dvbridge_geometry;
++#endif
++
+ class CRendererVAAPIGLES : public CLinuxRendererGLES
+ {
+ public:
+@@ -51,6 +58,10 @@ protected:
+   bool RenderHook(int idx) override;
+ #ifdef HAVE_DVBRIDGE
+   bool RenderDVBridge(int idx) override;
++  // Where the engine places the picture, and what of it the rectangle shows (view: also the
++  // brightness, contrast and scaling method of an SDR or HDR10 video). False: nothing of it
++  // is on the screen.
++  bool DVGeometry(dvbridge_geometry& geometry, DVPictureView& view) const;
+   // An SDR or HDR10 video the engine shows as it is (DVBRIDGE::EngineVideo): a video setting
+   // it does not apply gives the title back to Kodi's renderer.
+   void CheckEngineVideo() const;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 64ca9c9b26..11d19bf19e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -1510,18 +1510,16 @@ bool DVBRIDGE::EngineHDR10Output()
+ 
+ const char* DVBRIDGE::EngineVideoRefuses(const CVideoSettings& settings)
+ {
+-  // The engine places the whole picture, scaled bilinearly, and changes nothing of it.
+-  if (settings.m_ViewMode != ViewModeNormal || settings.m_CustomZoomAmount != 1.0f ||
+-      settings.m_CustomPixelRatio != 1.0f || settings.m_CustomVerticalShift != 0.0f ||
+-      settings.m_CustomNonLinStretch)
+-    return "a zoom or view mode is set";
+-  if (settings.m_Brightness != 50.0f || settings.m_Contrast != 50.0f)
+-    return "brightness or contrast is set";
+-  if (settings.m_ScalingMethod != VS_SCALINGMETHOD_LINEAR &&
+-      settings.m_ScalingMethod != VS_SCALINGMETHOD_AUTO)
+-    return "a scaler other than bilinear is set";
++  // The engine crops, places, enlarges and adjusts the picture (dvvk_set_view); it does not
++  // rotate it. Non-linear stretch is linear, as in Kodi's GLES renderer.
+   if (settings.m_Orientation != 0)
+     return "a rotation is set";
++  if (!CDVPrivateVulkan::HasView() &&
++      (settings.m_ViewMode != ViewModeNormal || settings.m_CustomZoomAmount != 1.0f ||
++       settings.m_CustomPixelRatio != 1.0f || settings.m_CustomVerticalShift != 0.0f ||
++       settings.m_Brightness != 50.0f || settings.m_Contrast != 50.0f))
++    return "a zoom, view mode, brightness or contrast is set, which this engine library does not "
++           "show (no dvvk_set_view)";
+   return nullptr;
+ }
+ 
+@@ -2097,7 +2095,8 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+                                             const AVFrame* enhancement,
+                                             const CDVMetadataBuffer& metadata,
+-                                            dvbridge_geometry geometry)
++                                            dvbridge_geometry geometry,
++                                            const DVPictureView& view)
+ {
+   if (m_dvStartup)
+   {
+@@ -2151,7 +2150,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   // waits for the next commit.
+   const auto atomic = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+   const bool mayHold = atomic && atomic->DVScanoutStable() && !m_dvModesetDeferred;
+-  m_dvFrame = m_dvBridge->PrepareHardware(layer, enhancement, metadata, geometry,
++  m_dvFrame = m_dvBridge->PrepareHardware(layer, enhancement, metadata, geometry, view,
+                                          m_nativeGuiCoverage ? &gui : nullptr, mayHold);
+   if (m_dvFrame)
+     m_dvExitPending = false;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 4956f07847..6ad2d4b46d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -113,7 +113,7 @@ public:
+   }
+   bool RenderDVBridge(const CDVBridgeGLES::Layer& layer, const AVFrame* enhancement,
+                        const CDVMetadataBuffer& metadata,
+-                       dvbridge_geometry geometry);
++                       dvbridge_geometry geometry, const DVPictureView& view);
+   bool EndDVBridge();
+   // Renderer teardown: when a refresh-rate restore is about to follow, the DV signal is
+   // restored in that mode change instead of in a separate one.
