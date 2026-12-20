@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sat, 19 Dec 2026 19:38:42 -0500
+Subject: [PATCH] Dolby Vision: a change of tunnel signal commits as a modeset
+
+An HDR10 video the engine shows, opened over a playing title with
+another refresh rate, gets the startup signal first: a black Dolby
+Vision frame in the new mode. The first HDR10 picture then changes
+DVBRIDGE_TUNNEL_FORMAT and HDR_OUTPUT_METADATA in a commit without
+ALLOW_MODESET, which the kernel refuses ("DVBridge output:
+stage=atomic-test errno=22"); the picture after the retry delay
+validates the full state and is taken, 0.3 to 0.4 s later. A change of
+signal now requires the modeset, as HDR10+ turning on or off does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp | 6 ++++--
+ xbmc/windowing/gbm/drm/DVBridgeState.cpp       | 7 ++++++-
+ xbmc/windowing/gbm/drm/DVBridgeState.h         | 7 +++++--
+ 3 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 11d19bf19e..a55ac2ce4e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -311,10 +311,12 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+                   "Dolby Vision picture; sent as Dolby Vision");
+       }
+       bool toggled = false;
+-      presented = drm && m_dvState.SetSignal(*drm, hdr10 ? &signal : nullptr, lldv) &&
++      bool signalChanged = false;
++      presented = drm && m_dvState.SetSignal(*drm, hdr10 ? &signal : nullptr, lldv, signalChanged) &&
+                   m_dvState.SetHDR10Plus(*drm, hdr10plus ? &packet : nullptr, toggled);
+       const bool packetStaged = presented && m_dvState.HDR10PlusStaged();
+-      if (presented && toggled)
++      // (e.g. the first HDR10 picture after the startup signal's Dolby Vision black frame)
++      if (presented && (toggled || signalChanged))
+         drm->RequireDVModeset();
+       // An SDR picture's gamut is signalled with it (the connector's Colorspace); changing it
+       // is a modeset for the kernel.
+diff --git a/xbmc/windowing/gbm/drm/DVBridgeState.cpp b/xbmc/windowing/gbm/drm/DVBridgeState.cpp
+index 225d7852eb..a3e920a57d 100644
+--- a/xbmc/windowing/gbm/drm/DVBridgeState.cpp
++++ b/xbmc/windowing/gbm/drm/DVBridgeState.cpp
+@@ -5,6 +5,7 @@
+ #include "utils/log.h"
+ 
+ #include <cstring>
++#include <utility>
+ 
+ using namespace KODI::WINDOWING::GBM;
+ 
+@@ -136,8 +137,9 @@ bool CDVBridgeState::SupportsLLDV(CDRMObject& connector)
+ }
+ 
+ bool CDVBridgeState::SetSignal(CDRMAtomic& drm, const DVBRIDGE::TunnelHDR10Signal* hdr10,
+-                               bool lldv)
++                               bool lldv, bool& changed)
+ {
++  changed = false;
+   lldv = lldv && !hdr10;
+   if (!Captured() || m_owner != &drm)
+     return false;
+@@ -152,6 +154,7 @@ bool CDVBridgeState::SetSignal(CDRMAtomic& drm, const DVBRIDGE::TunnelHDR10Signa
+       "DVBRIDGE_TUNNEL_FORMAT", hdr10 ? "hdr10" : lldv ? "lldv" : "dolby-vision");
+   if (!value || !metadata)
+     return false;
++  const auto before = std::make_pair(format->transport, metadata->transport);
+   format->transport = *value;
+   if (!hdr10)
+   {
+@@ -160,6 +163,7 @@ bool CDVBridgeState::SetSignal(CDRMAtomic& drm, const DVBRIDGE::TunnelHDR10Signa
+     // no HDR10+ with a Dolby Vision picture
+     if (auto* hdr10plus = Find("HDR10PLUS_METADATA"))
+       hdr10plus->transport = 0;
++    changed = before != std::make_pair(format->transport, metadata->transport);
+     return true;
+   }
+   const std::array<uint16_t, 12> key{hdr10->primaries[0][0], hdr10->primaries[0][1],
+@@ -184,6 +188,7 @@ bool CDVBridgeState::SetSignal(CDRMAtomic& drm, const DVBRIDGE::TunnelHDR10Signa
+               hdr10->maxLuminance, hdr10->minLuminance / 10000.0, hdr10->maxCll, hdr10->maxFall);
+   }
+   metadata->transport = m_hdr10Blob.Get();
++  changed = before != std::make_pair(format->transport, metadata->transport);
+   return true;
+ }
+ 
+diff --git a/xbmc/windowing/gbm/drm/DVBridgeState.h b/xbmc/windowing/gbm/drm/DVBridgeState.h
+index dbeb11e3be..4cd1d302f1 100644
+--- a/xbmc/windowing/gbm/drm/DVBridgeState.h
++++ b/xbmc/windowing/gbm/drm/DVBridgeState.h
+@@ -36,8 +36,11 @@ public:
+    * (nullptr), or HDR10 with its static metadata (DVBRIDGE_TUNNEL_FORMAT
+    * hdr10 and an HDR_OUTPUT_METADATA blob, linux-9928), or with lldv (and
+    * no hdr10) player-led Dolby Vision (DVBRIDGE_TUNNEL_FORMAT lldv, no HDR
+-   * metadata). False when the connector has no such format. */
+-  bool SetSignal(CDRMAtomic& drm, const DVBRIDGE::TunnelHDR10Signal* hdr10, bool lldv = false);
++   * metadata). False when the connector has no such format. changed: the
++   * format or the metadata differs from the last Stage's, which the kernel
++   * makes a modeset. */
++  bool SetSignal(CDRMAtomic& drm, const DVBRIDGE::TunnelHDR10Signal* hdr10, bool lldv,
++                 bool& changed);
+   /* The connector takes HDR10 tunnel pictures (DVBRIDGE_TUNNEL_FORMAT's hdr10). */
+   static bool SupportsHDR10(CDRMObject& connector);
+   /* ... and player-led Dolby Vision (its lldv). */
+-- 
+2.53.0
+
