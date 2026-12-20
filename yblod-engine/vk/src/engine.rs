@@ -3533,7 +3533,8 @@ impl Engine {
             .image(out_image)
             .subresource_range(range)];
         unsafe { d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(before)) };
-        if shell.is_some() && !scanned && stays {
+        let scan = shell.is_some() && !scanned && stays;
+        if scan {
             let dirty = match (self.cb1_tiles_valid, self.cb1_dirty.take()) {
                 (true, Some(rects)) => rects,
                 _ => vec![[0, 0, canvas_w, canvas_h]],
@@ -3588,7 +3589,11 @@ impl Engine {
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)];
             unsafe { d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&m)) };
         }
-        let wait_stage = vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
+        let mut wait_stage = vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
+        if scan {
+            // the scan reads the shell's layer too
+            wait_stage |= vk::PipelineStageFlags2::COMPUTE_SHADER;
+        }
         self.queue_frame(ci, waits, wait_stage, f.release_wait, out_fd, shell.map(|(_, _, fd)| fd))
     }
 
