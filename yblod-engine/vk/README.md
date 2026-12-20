@@ -451,16 +451,21 @@ shift crop the picture, and brightness and contrast change it.
 
 **The lean pass** (ABI 3 still: a new optional symbol and frame flag).
 One fragment pass into an output image instead of the compute passes into a
-linear buffer, for what needs no more: so far an SDR video to SDR output.
+linear buffer, for what needs no more: an SDR video to SDR output, a plain
+HDR10 video to HDR10 output, either under the shell's GUI layer.
 - *API.* `dvvk_set_output_image(engine, slot, &dmabuf)`: the slot's output
   is an image of the canvas's size, XRGB8888 or ARGB8888, with any modifier
   the device renders to (a scanout's tiled one: a fragment pass into a
   linear target is slow). A frame with `DVVK_FRAME_LEAN` goes into such a
   slot, any other into a buffer slot (-2 otherwise). The caller chooses the
   pass frame by frame: the engine takes a lean frame if it is an SDR video
-  (`DVVK_SDR_VIDEO`) to SDR output with a single layer, no overlay and no
-  view, a resized one bilinearly, and returns -2 for anything else (render
-  it without the flag into a buffer). dvvk-bench: `--lean`, `--lean-modifier`.
+  (`DVVK_SDR_VIDEO`) to SDR output, or a plain HDR10 video (an identity
+  composer, `dvvk_hdr10_to_dovi`'s metadata) to HDR10 output with
+  `DVVK_HDR10_SOURCE`, with a single layer, no view, a resized one
+  bilinearly, and no overlay but the shell's 8-bit layer at the canvas's
+  size, and returns -2 for anything else (subtitle bitmaps, the test
+  picture, a linear or a scaled shell: render it without the flag into a
+  buffer). dvvk-bench: `--lean`, `--lean-modifier`.
 - *The pass.* `shaders/lean.frag`: the decoded planes through the hardware
   sampler (luma at the pixel's centre, chroma at the same point with its
   siting, left or top-left; edges clamped), then the SDR video map as the
@@ -468,15 +473,27 @@ linear buffer, for what needs no more: so far an SDR video to SDR output.
   the stream's black exact), black outside the picture. Its chroma is the
   4:2:0 planes' own bilinear sample where the pack's is the tunnel's 4:2:2,
   so the two agree exactly on an unscaled picture and differ at edges of a
-  resized one. A queue that draws and dynamic rendering are needed (the
+  resized one. An HDR10 video's codes go out as they are, in the tunnel's
+  4:2:2 word (a pixel's luma, its pair's chroma sampled at the even pixel):
+  today's HDR10 output maps them (the same map as HDR10+'s), which moves a
+  chroma sample by a code in about a quarter of a picture and clips
+  Y'CbCr outside R'G'B'. The shell's layer is read pixel by pixel (no
+  tiles, damage or colour cache): HDR10's blended in 12-bit codes as the
+  pack's prepared overlay (`overlay_source_colour`, the luma by its own
+  pixel, the chroma 1-2-1 about the even one), SDR's as premultiplied sRGB
+  over the display's codes before the dither. Under CB1's contract the pack
+  filters 4:2:0 chroma by Annex B and blends CB1's way; the lean pass does
+  neither. A queue that draws and dynamic rendering are needed (the
   engine's queue family is the first with compute: on Intel and AMD the
   graphics one).
 - *Checks.* `tools/lean-check.sh` on sdr-video-clips.sh's videos (and a
-  top-left sited, a full-range and a BT.601 one): each picture against
-  `dvvk-map-test --lean`, the pass in double precision from the planes
-  `dvvk-bench --planes` writes, no sample more than one code off; a linear
-  image gives the tiled one's bytes. Every other pass is unchanged (golden,
-  the strict SDR hashes and the HDR10 dumps).
+  top-left sited, a full-range and a BT.601 one), and given them on plain
+  HDR10 videos (`HDR10`, `HDR10_SD`) and a GUI layer (`OVERLAY`): each
+  picture against `dvvk-map-test --lean`, the pass in double precision from
+  the planes `dvvk-bench --planes` writes, no sample more than one code off
+  (HDR10: a 12-bit one); a linear image gives the tiled one's bytes. Every
+  other pass is unchanged (golden, the strict SDR hashes and the HDR10
+  dumps).
 
 Test tools (`tools/`, not in the image): `dvvk-bench` (the engine alone,
 headless; `--flip` for Kodi's GUI framebuffer, `--el-scaler`, `--output hdr10|hdr10plus|sdr`, `--hdr10-source`,

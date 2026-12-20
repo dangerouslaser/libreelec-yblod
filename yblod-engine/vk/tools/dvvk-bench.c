@@ -336,8 +336,20 @@ static int fill_bo(struct bo *b, const uint8_t *src)
 {
     uint32_t stride = 0;
     void *map = NULL;
-    uint8_t *p = gbm_bo_map(b->bo, 0, 0, W, H, GBM_BO_TRANSFER_WRITE, &stride, &map);
-    if (!p)
+    uint8_t *m = NULL, *p;
+    size_t len = 0;
+    /* a linear buffer through its dma-buf, as read_bo */
+    if (b->linear) {
+        size_t off = gbm_bo_get_offset(b->bo, 0);
+        len = off + (size_t)b->stride * H;
+        m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
+        if (m == MAP_FAILED)
+            return -1;
+        struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
+        ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &sync);
+        p = m + off;
+        stride = b->stride;
+    } else if (!(p = gbm_bo_map(b->bo, 0, 0, W, H, GBM_BO_TRANSFER_WRITE, &stride, &map)))
         return -1;
     if (bo_format == GBM_FORMAT_ABGR16161616F) {
         /* BGRA8 premultiplied sRGB -> RGBA half, premultiplied linear */
@@ -352,12 +364,15 @@ static int fill_bo(struct bo *b, const uint8_t *src)
                 row[4 * x + 3] = half(a);
             }
         }
+    } else
+        for (int y = 0; y < H; y++)
+            memcpy(p + (size_t)y * stride, src + (size_t)y * W * 4, W * 4);
+    if (m) {
+        struct dma_buf_sync sync = {DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE};
+        ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &sync);
+        munmap(m, len);
+    } else
         gbm_bo_unmap(b->bo, map);
-        return 0;
-    }
-    for (int y = 0; y < H; y++)
-        memcpy(p + (size_t)y * stride, src + (size_t)y * W * 4, W * 4);
-    gbm_bo_unmap(b->bo, map);
     return 0;
 }
 
