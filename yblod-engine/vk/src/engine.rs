@@ -910,6 +910,7 @@ struct Profile {
     stages: Vec<[f64; 4]>, // reconstruction, prepare, pack (GPU ms), plan (CPU ms)
     prepared: u32,
     fel: Vec<[f64; 4]>, // staged FEL: vertical_pair, luma_phase_guide, phase_vertical_uv, chroma
+    unread: u32,        // frames whose timestamps could not be read
 }
 
 impl Ctx {
@@ -2919,9 +2920,13 @@ impl Engine {
         let c = &self.ring[ci];
         let mut ts = [0u64; PROFILE_FEL_POINTS as usize];
         let n = if c.fel_stamped { PROFILE_FEL_POINTS } else { PROFILE_POINTS } as usize;
-        let ok =
-            unsafe { self.d.device.get_query_pool_results(q, 0, &mut ts[..n], vk::QueryResultFlags::TYPE_64) }.is_ok();
-        if !ok {
+        if let Err(e) =
+            unsafe { self.d.device.get_query_pool_results(q, 0, &mut ts[..n], vk::QueryResultFlags::TYPE_64) }
+        {
+            profile.unread += 1;
+            if profile.unread % PROFILE_WINDOW as u32 == 1 {
+                eprintln!("dvvk profile: a frame's timestamps not read ({e}), {} so far", profile.unread);
+            }
             return;
         }
         let period = self.d.timestamp_period as f64 / 1e6;
