@@ -498,13 +498,21 @@ uvec2 cb1_overlay(uint x, uint y, bool odd, uvec2 v)
 
 // Convert the two layers once, then reuse each for both output samples.
 // Keep conversion separate from the alpha/base blend to retain operation order.
+// The invocation's last conversion is kept: the colour depends on the
+// unpremultiplied value alone, so a run of one colour (a scrim, at any alpha)
+// is converted once.
+vec3 cb1_last_v = vec3(-1.0), cb1_last_colour;
 vec4 cb1_pair_colour(vec4 layer)
 {
     if (!(layer.a > 0.0)) return vec4(0.0);
     vec3 v = clamp(layer.rgb / layer.a, 0.0, 1.0);
-    vec3 q = coeff[25] != 0.0 ? v : cb1_gui_pq(v);
-    q = cb1_matrix_pq(q);
-    return vec4(cb1_mul(0u, q - vec3(coeff[9], coeff[10], coeff[11])), layer.a);
+    if (v != cb1_last_v) {
+        vec3 q = coeff[25] != 0.0 ? v : cb1_gui_pq(v);
+        q = cb1_matrix_pq(q);
+        cb1_last_colour = cb1_mul(0u, q - vec3(coeff[9], coeff[10], coeff[11]));
+        cb1_last_v = v;
+    }
+    return vec4(cb1_last_colour, layer.a);
 }
 void cb1_pair_layers(uint x, uint y, out vec4 a, out vec4 b)
 {
