@@ -11,7 +11,9 @@
 // shell's layer (gui bit 0) goes over the picture as the pack blends it:
 // HDR10's in 12-bit codes (blend_luma, blend_chroma's 1-2-1 about the even
 // pixel), SDR's as premultiplied sRGB over the display's codes, before the
-// dither. dvvk-map-test --lean is the CPU's model of it.
+// dither. Once the engine has scanned the layer (gui bit 2), it is read only
+// in the 32x32 tiles cb1_tiles.comp found occupied. dvvk-map-test --lean is
+// the CPU's model of it.
 layout(binding = 0) uniform sampler2D luma;
 layout(binding = 1) uniform sampler2D chroma;
 #define MAP_PARAMS_BINDING 2
@@ -20,6 +22,7 @@ layout(binding = 3, std430) readonly buffer Ranks { uint ranks[]; };   // dvvk_m
 layout(binding = 4) uniform sampler2D shell;   // the shell's layer, the canvas's size
 layout(binding = 5, std430) readonly buffer Coeff { float coeff[]; };   // HDR10: the plan's gui_coeff
 #include "overlay_colour.glsl"
+layout(binding = 6, std430) readonly buffer Tiles { uint occupied; uint pad[3]; uint tiles[]; };   // cb1_tiles.comp's
 layout(push_constant) uniform Push {
     ivec4 placement;   // the picture's rectangle in the canvas: x, y, w, h
     ivec4 area;        // the film's area in the canvas: x0, y0, x1, y1
@@ -28,7 +31,7 @@ layout(push_constant) uniform Push {
     uint top_left;     // chroma sited top left (else left)
     uvec4 black;       // HDR10: the stream's black codes (Y, Cb, Cr)
     uint hdr10;
-    uint gui;          // bit 0: the shell's layer; bit 1: its rows bottom first
+    uint gui;          // bit 0: the shell's layer; 1: its rows bottom first; 2: tiles maps it
 };
 layout(location = 0) out vec4 frag;
 
@@ -40,6 +43,12 @@ uvec4 layer_rgba(int x, int y)
     vec4 v = texelFetch(shell, ivec2(clamp(x, 0, size.x - 1), (gui & 2u) != 0u ? size.y - 1 - y : y), 0);
     uvec4 b = uvec4(round(clamp(v, 0.0, 1.0) * 255.0));
     return uvec4(min(b.rgb, uvec3(b.a)), b.a);
+}
+
+// Whether the layer's 32x32 tile at (x, y), in output rows, has no alpha.
+bool tile_empty(int x, int y)
+{
+    return (gui & 4u) != 0u && tiles[(y >> 5) * ((textureSize(shell, 0).x + 31) >> 5) + (x >> 5)] == 0u;
 }
 
 // HDR10: the layer's pixel in the output's 12-bit codes, its coverage in w
@@ -86,7 +95,8 @@ void main()
             vec2 c = textureLod(chroma, 2.0 * q / size, 0.0).rg;
             v = uvec2(floor(vec2(textureLod(luma, p / size, 0.0).r, odd ? c.g : c.r) * code_scale + 0.5));
         }
-        if ((gui & 1u) != 0u) {
+        // a pair's left neighbour is in the tile before at the tile's start
+        if ((gui & 1u) != 0u && !(tile_empty(even, px.y) && ((even & 31) != 0 || even == 0 || tile_empty(even - 1, px.y)))) {
             vec4 l = layer_codes(even - 1, px.y), m = layer_codes(even, px.y), r = layer_codes(even + 1, px.y);
             vec4 g = odd ? r : m;
             if (g.w > 0.0)
@@ -104,7 +114,7 @@ void main()
         if (any(greaterThanEqual(abs(codes - vec3(mp.black_in.xyz)), vec3(0.25))))
             c = mp.out_code.x * map_nonlinear(codes) + mp.out_code.y;
     }
-    if ((gui & 1u) != 0u) {
+    if ((gui & 1u) != 0u && !tile_empty(px.x, px.y)) {
         // premultiplied sRGB over the display's codes
         vec4 g = vec4(layer_rgba(px.x, px.y)) * (1.0 / 255.0);
         if (g.a > 0.0)

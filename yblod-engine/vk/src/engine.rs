@@ -997,6 +997,8 @@ pub struct Engine {
     cb1_tiles: DeviceBuffer, // occupied count (16 bytes), then a word per tile
     cb1_tiles_pipe: Pipeline,
     cb1_tiles_valid: bool, // every tile is of the shell scanned last
+    tiles_generation: Option<u64>, // the shell generation cb1_tiles were scanned for
+    lean_generation: Option<u64>,  // the shell generation the last lean frame read
     // What of the shell changed since the last scan (pixel x0, y0, x1, y1;
     // None: everything), and the damage the next set_shell came with.
     cb1_dirty: Option<Vec<[u32; 4]>>,
@@ -1567,6 +1569,8 @@ impl Engine {
             cb1_tiles,
             cb1_tiles_pipe,
             cb1_tiles_valid: false,
+            tiles_generation: None,
+            lean_generation: None,
             cb1_dirty: None,
             shell_damage: None,
             shell_generation: 0,
@@ -3314,7 +3318,7 @@ impl Engine {
                 &self.d,
                 "lean.vert",
                 "lean.frag",
-                &[sampled, sampled, storage, storage, sampled, storage],
+                &[sampled, sampled, storage, storage, sampled, storage, storage],
                 std::mem::size_of::<LeanPush>() as u32,
                 vk::Format::B8G8R8A8_UNORM,
             )?);
@@ -3423,6 +3427,11 @@ impl Engine {
             let coeff = bytes_of(&p.gui_coeff);
             ctx.gui_coeff.bytes_mut()[..coeff.len()].copy_from_slice(coeff);
         }
+        // The layer's tiles: scanned once the shell's contents stay a second
+        // frame (an OSD that changes every frame is read whole instead).
+        let scanned = self.cb1_tiles_valid && self.tiles_generation == Some(self.shell_generation);
+        let stays = self.lean_generation == Some(self.shell_generation);
+        self.lean_generation = shell.map(|_| self.shell_generation);
         let push = LeanPush {
             placement: p.placement,
             area: p.active,
@@ -3432,7 +3441,7 @@ impl Engine {
             top_left: p.top_left,
             black: p.black,
             hdr10: hdr10 as u32,
-            gui: shell.is_some() as u32 | (self.sources.shell_flip as u32) << 1,
+            gui: shell.is_some() as u32 | (self.sources.shell_flip as u32) << 1 | ((scanned || stays) as u32) << 2,
         };
         let d = &self.d;
         let cmd = ctx.cmd;
@@ -3484,10 +3493,10 @@ impl Engine {
             .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .image(out_image)
             .subresource_range(range);
-        // the shell's layer (its writer's queue: any)
+        // the shell's layer (its writer's queue: any), for the scan too
         let layer = shell.map(|(image, _, _)| {
             vk::ImageMemoryBarrier2::default()
-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
                 .old_layout(vk::ImageLayout::GENERAL)
                 .new_layout(vk::ImageLayout::GENERAL)
@@ -3523,8 +3532,25 @@ impl Engine {
             .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
             .image(out_image)
             .subresource_range(range)];
+        unsafe { d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(before)) };
+        if shell.is_some() && !scanned && stays {
+            let dirty = match (self.cb1_tiles_valid, self.cb1_dirty.take()) {
+                (true, Some(rects)) => rects,
+                _ => vec![[0, 0, canvas_w, canvas_h]],
+            };
+            self.record_tile_scan(cmd, &dirty, self.ring[ci].bounds_result.buffer);
+            self.ring[ci].bounds_generation = Some(self.shell_generation);
+            self.cb1_tiles_valid = true;
+            self.cb1_dirty = Some(Vec::new());
+            self.tiles_generation = Some(self.shell_generation);
+            let m = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+            unsafe { d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&m)) };
+        }
         unsafe {
-            d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(before));
             d.device.cmd_begin_rendering(
                 cmd,
                 &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachments),
@@ -3543,6 +3569,7 @@ impl Engine {
                 Bind::Buffer(tables),
                 Bind::Sampled(shell.map_or(luma.view, |(_, view, _)| view), self.linear),
                 Bind::Buffer(gui_coeff),
+                Bind::Buffer(self.cb1_tiles.buffer),
             ],
         );
         gpu::push_constants(d, cmd, pipe, &push);
@@ -3554,13 +3581,53 @@ impl Engine {
             }
             d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&after));
         }
+        if shell.is_some() {
+            // a later frame's scan rewrites the tiles this one read
+            let m = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)];
+            unsafe { d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&m)) };
+        }
         let wait_stage = vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
         self.queue_frame(ci, waits, wait_stage, f.release_wait, out_fd, shell.map(|(_, _, fd)| fd))
     }
 
-    fn record_submit(&mut self, f: &FrameIn, ci: usize, waits: &[vk::Semaphore], check: bool) -> Result<u64> {
+    /// cb1_tiles.comp over the shell's layer (acquired already) into
+    /// cb1_tiles: the tiles `dirty` touches, then the occupied count, copied
+    /// to `bounds` for collect_frame (zero: a transparent overlay is bypassed).
+    fn record_tile_scan(&self, cmd: vk::CommandBuffer, dirty: &[[u32; 4]], bounds: vk::Buffer) {
+        let d = &self.d;
         let [canvas_w, canvas_h] = self.canvas;
         let cb1_grid = cb1_tiles(self.canvas);
+        let sh = self.sources.shell().unwrap();
+        let tiles = crate::damage::tile_rects(dirty, CB1_TILE, cb1_grid);
+        let flip = self.sources.shell_flip as u32;
+        let binds = [Bind::Sampled(sh.image.view, self.linear), Bind::Buffer(self.cb1_tiles.buffer)];
+        gpu::compute_barrier(d, cmd);
+        for (i, t) in tiles.iter().enumerate() {
+            let push = [canvas_w, canvas_h, cb1_grid.0, cb1_grid.1, t[0], t[1], 0u32, flip];
+            if i == 0 {
+                self.dispatch(cmd, &self.cb1_tiles_pipe, &binds, &push, (t[2] - t[0], t[3] - t[1]));
+            } else {
+                gpu::push_constants(d, cmd, &self.cb1_tiles_pipe, &push);
+                unsafe { d.device.cmd_dispatch(cmd, t[2] - t[0], t[3] - t[1], 1) };
+            }
+        }
+        gpu::compute_barrier(d, cmd);
+        self.dispatch(
+            cmd,
+            &self.cb1_tiles_pipe,
+            &binds,
+            &[canvas_w, canvas_h, cb1_grid.0, cb1_grid.1, 0, 0, 1u32, flip],
+            (1, 1),
+        );
+        gpu::compute_barrier(d, cmd);
+        let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4 }];
+        unsafe { d.device.cmd_copy_buffer(cmd, self.cb1_tiles.buffer, bounds, &region) };
+    }
+
+    fn record_submit(&mut self, f: &FrameIn, ci: usize, waits: &[vk::Semaphore], check: bool) -> Result<u64> {
+        let [canvas_w, canvas_h] = self.canvas;
         let slot = self.ring[ci].slot();
         let p = &*self.plan;
         let out = self.outputs.get(f.output as usize).and_then(|o| o.as_ref()).ok_or(Error::Missing("output"))?;
@@ -3786,43 +3853,18 @@ impl Engine {
             let sh = self.sources.shell().unwrap();
             gpu::acquire_foreign_images(d, cmd, &[sh.image.image]);
             shell_read = Some(sh.fd);
-            let full = [[0, 0, canvas_w, canvas_h]];
             let dirty = match (self.cb1_tiles_valid, self.cb1_dirty.take()) {
                 (true, Some(rects)) => rects,
-                _ => full.to_vec(),
+                _ => vec![[0, 0, canvas_w, canvas_h]],
             };
-            let tiles = crate::damage::tile_rects(&dirty, CB1_TILE, cb1_grid);
-            let flip = self.sources.shell_flip as u32;
-            let binds = [Bind::Sampled(sh.image.view, self.linear), Bind::Buffer(self.cb1_tiles.buffer)];
-            gpu::compute_barrier(d, cmd);
-            for (i, t) in tiles.iter().enumerate() {
-                let push = [canvas_w, canvas_h, cb1_grid.0, cb1_grid.1, t[0], t[1], 0u32, flip];
-                if i == 0 {
-                    self.dispatch(cmd, &self.cb1_tiles_pipe, &binds, &push, (t[2] - t[0], t[3] - t[1]));
-                } else {
-                    gpu::push_constants(d, cmd, &self.cb1_tiles_pipe, &push);
-                    unsafe { d.device.cmd_dispatch(cmd, t[2] - t[0], t[3] - t[1], 1) };
-                }
-            }
-            gpu::compute_barrier(d, cmd);
-            self.dispatch(
-                cmd,
-                &self.cb1_tiles_pipe,
-                &binds,
-                &[canvas_w, canvas_h, cb1_grid.0, cb1_grid.1, 0, 0, 1u32, flip],
-                (1, 1),
-            );
-            gpu::compute_barrier(d, cmd);
-            let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4 }];
-            unsafe {
-                d.device.cmd_copy_buffer(cmd, self.cb1_tiles.buffer, self.ring[ci].bounds_result.buffer, &region)
-            };
+            self.record_tile_scan(cmd, &dirty, self.ring[ci].bounds_result.buffer);
             self.ring[ci].bounds_generation = Some(self.shell_generation);
             if !self.cb1_tiles_valid {
                 eprintln!("dvvk: native CB1 OSD (GPU tile occupancy)");
             }
             self.cb1_tiles_valid = true;
             self.cb1_dirty = Some(Vec::new());
+            self.tiles_generation = Some(self.shell_generation);
             self.ring[ci].prepared = true;
         }
         stamp(cmd, 9);
