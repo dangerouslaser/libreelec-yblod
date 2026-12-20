@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sun, 20 Dec 2026 14:49:27 -0500
+Subject: [PATCH] Dolby Vision: a window without a video control still shows
+ the GUI
+
+While the output belongs to the engine, only a picture the engine
+prepares reaches the screen. A window with no video control (an add-on's
+xbmcgui.Window, a skin window without a videowindow) never renders the
+video, so nothing was committed: the TV held the last frame and the video
+stalled behind it.
+
+Such a window now has the video rendered once per frame with an empty
+view window. The renderer prepares the picture at its last place with
+DVVK_FRAME_NO_PICTURE where the engine library takes it (dvvk_frame_flags):
+the GUI goes out over black with static display management, and the
+picture is retired as shown. A library without the flag keeps today's
+behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../VideoRenderers/DVPictureView.h            |  2 ++
+ .../VideoRenderers/DVPrivateVulkan.cpp        | 22 +++++++++++++++++++
+ .../VideoRenderers/DVPrivateVulkan.h          |  6 +++++
+ .../HwDecRender/RendererVAAPIGLES.cpp         | 15 ++++++++++++-
+ .../HwDecRender/RendererVAAPIGLES.h           |  4 ++++
+ xbmc/guilib/GUIWindowManager.cpp              |  9 ++++++++
+ xbmc/windowing/WinSystem.h                    |  2 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  8 +++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  5 +++++
+ 9 files changed, 72 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPictureView.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPictureView.h
+index 6603d05643..d3f2aa9eba 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPictureView.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPictureView.h
+@@ -13,6 +13,8 @@ struct DVPictureView
+   float brightness{0.0f};
+   float contrast{1.0f};
+   int scaler{-1};
++  // None of the picture is shown (DVVK_FRAME_NO_PICTURE): the geometry stays its last place.
++  bool noPicture{false};
+ 
+   bool Cropped() const { return crop[2] > 0.0f && crop[3] > 0.0f; }
+   bool operator==(const DVPictureView&) const = default;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+index 8f636cf484..04bcfea044 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+@@ -279,6 +279,25 @@ uint32_t CDVPrivateVulkan::SDRFlags()
+   return flags;
+ }
+ 
++uint32_t CDVPrivateVulkan::FrameFlags()
++{
++  static std::once_flag probed;
++  static uint32_t flags = DVVK_FRAME_AUTO_OVERLAY | DVVK_FRAME_DESKTOP | DVVK_FRAME_LEAN;
++  std::call_once(probed, [] {
++    const char* library = std::getenv("DV_VULKAN_ENGINE_LIBRARY");
++    if (!library || !library[0]) library = DVVK_LIBRARY;
++    void* handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
++    if (!handle)
++      return;
++    auto frameFlags = reinterpret_cast<uint32_t (*)()>(dlsym(handle, "dvvk_frame_flags"));
++    if (frameFlags)
++      flags = frameFlags();
++    dlclose(handle);
++    CLog::Log(LOGINFO, "Vulkan engine {}: frame flags {:#x}", library, flags);
++  });
++  return flags;
++}
++
+ namespace
+ {
+ // SDR output's display (DVVK_OUTPUT_SDR's dvvk_output_mode), from the environment that
+@@ -1196,6 +1215,9 @@ dvvk_frame CDVPrivateVulkan::Frame(unsigned blSurface, unsigned elSurface, const
+   frame.metadata = metadata;
+   frame.metadata_size = size;
+   frame.flags = DVVK_FRAME_AUTO_OVERLAY;
++  // The GUI over none of the picture: static display management, as for a desktop.
++  if (m_view.noPicture)
++    frame.flags |= DVVK_FRAME_DESKTOP | DVVK_FRAME_NO_PICTURE;
+   return frame;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+index 5455051b1d..ffa9f22d6f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+@@ -9,6 +9,9 @@
+ #include <EGL/eglext.h>
+ #include <gbm.h>
+ #include <dv-engine-vk/dv_engine_vk.h>
++#ifndef DVVK_FRAME_NO_PICTURE
++#define DVVK_FRAME_NO_PICTURE 8u // an engine header from before it: FrameFlags() asks the library
++#endif
+ #include <cstddef>
+ #include <cstdint>
+ #include <string>
+@@ -45,6 +48,9 @@ public:
+   /* The DVVK_SDR_* flags the library's SDR output takes (dvvk_sdr_flags, an
+    * optional symbol; without it GAMMA22, LIMITED, NO_DITHER and HLG). */
+   static uint32_t SDRFlags();
++  /* The DVVK_FRAME_* flags the library takes (dvvk_frame_flags, an optional
++   * symbol; without it AUTO_OVERLAY, DESKTOP and LEAN). */
++  static uint32_t FrameFlags();
+   /* The SDR display the settings ask for (DV_SDR_TARGET) is one the library
+    * takes: without that there is no SDR output, rather than another display's. */
+   static bool SDRDisplayUsable();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index af6958cd9f..ee9a1201f2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -21,6 +21,7 @@
+ #include "utils/log.h"
+ #ifdef HAVE_DVBRIDGE
+ #include "ServiceBroker.h"
++#include "cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h"
+ #include "windowing/gbm/WinSystemGbmGLESContext.h"
+ #include <algorithm>
+ #include <cmath>
+@@ -300,7 +301,19 @@ bool CRendererVAAPIGLES::RenderDVBridge(int idx)
+   layer.sdr = picture->DVDPic.doviPlain == DVBRIDGE::PLAIN_SDR;
+   dvbridge_geometry geometry;
+   DVPictureView view;
+-  if (!DVGeometry(geometry, view))
++  if (DVGeometry(geometry, view))
++  {
++    m_dvPlace = geometry;
++    m_dvPlaced = true;
++  }
++  // Placed nowhere (an empty view window): prepared at its last place with none of it shown,
++  // where the engine can, so that the GUI over it still reaches the screen.
++  else if (m_dvPlaced && (CDVPrivateVulkan::FrameFlags() & DVVK_FRAME_NO_PICTURE))
++  {
++    geometry = m_dvPlace;
++    view.noPicture = true;
++  }
++  else
+     return false;
+   return window->RenderDVBridge(layer, buffer.doviEnhancement.get(), buffer.doviMetadata, geometry,
+                                 view);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+index 7eb45df21b..f8d1650437 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+@@ -12,6 +12,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h"
+ #ifdef HAVE_DVBRIDGE
+ #include "cores/VideoPlayer/VideoRenderers/DVPictureView.h"
++#include "dvbridge_core.h"
+ #endif
+ 
+ #include <array>
+@@ -66,6 +67,9 @@ protected:
+   // it does not apply gives the title back to Kodi's renderer.
+   void CheckEngineVideo() const;
+   bool m_dvEngineVideo{false};
++  // The last place DVGeometry gave: a picture with none of it shown stays there.
++  dvbridge_geometry m_dvPlace{};
++  bool m_dvPlaced{false};
+ #endif
+   void AfterRenderHook(int idx) override;
+ 
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 13944bf737..ba8dc0f61f 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -1414,6 +1414,15 @@ void CGUIWindowManager::RenderEx() const
+   CGUIWindow* pWindow = GetWindow(GetActiveWindow());
+   if (pWindow)
+     pWindow->RenderEx();
++#ifdef HAVE_DVBRIDGE
++  // A window without a video control over a video that only the output shows: the video is
++  // rendered placed nowhere, so the GUI still reaches the screen and the video plays on.
++  if (CServiceBroker::GetWinSystem()->VideoUnrendered())
++  {
++    CServiceBroker::GetWinSystem()->GetGfxContext().SetViewWindow(0, 0, 0, 0);
++    CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->Render(false, 255, false);
++  }
++#endif
+ 
+   // We don't call RenderEx for now on dialogs since it is used
+   // to trigger non gui video rendering. We can activate it later at any time.
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 67205873ab..7e8040222d 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -293,6 +293,8 @@ public:
+   virtual bool IsHdrComposite() const { return false; }
+   virtual bool UsesNativeGuiCoverage() const { return false; }
+   virtual bool CanReuseGuiComposite() const { return false; }
++  //! A video plays through the output and no window drew it in this frame.
++  virtual bool VideoUnrendered() const { return false; }
+ 
+   /*!
+    * \brief Gets debug info from video renderer for use in "Debug Info OSD" (Alt + O)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index a55ac2ce4e..1a01f797a6 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -229,6 +229,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     }
+   };
+ 
++  m_dvVideoAsked = false;
+   if (m_dvExitPending)
+   {
+     m_dvRestorePending = false;
+@@ -2107,6 +2108,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+     CLog::Log(LOGINFO, "DVBridge: startup output handed to the video");
+   }
+   m_dvFrame = false;
++  m_dvVideoAsked = true;
+   if (auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM); drm && !drm->DVRetryReady())
+     return false;
+   if (!BeginDVBridge())
+@@ -2160,6 +2162,12 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   return m_dvFrame;
+ }
+ 
++bool CWinSystemGbmGLESContext::VideoUnrendered() const
++{
++  return m_dvState.Captured() && m_dvVideo && !m_dvExitPending && !m_dvVideoAsked &&
++         (CDVPrivateVulkan::FrameFlags() & DVVK_FRAME_NO_PICTURE);
++}
++
+ bool CWinSystemGbmGLESContext::EndDVBridge()
+ {
+   DVBRIDGE::playbackSDR.store(false);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 6ad2d4b46d..10b43a5e8d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -64,6 +64,9 @@ public:
+   bool IsHdrComposite() const override { return m_guiCompositing; }
+   bool UsesNativeGuiCoverage() const override { return m_nativeGuiCoverage; }
+   bool CanReuseGuiComposite() const override;
++#ifdef HAVE_DVBRIDGE
++  bool VideoUnrendered() const override;
++#endif
+   float GetFrameLatencyAdjustment() override;
+   void SetViewPort(const CRect& viewPort) override;
+   void SetScissors(const CRect& rect) override;
+@@ -225,6 +228,8 @@ private:
+   bool m_dvMenuModeset = false;
+   bool m_dvMenuFailed = false;
+   bool m_dvVideo = false;
++  // A window asked for the video's picture in this frame (RenderDVBridge).
++  bool m_dvVideoAsked = false;
+   // The video configured has no Dolby Vision (VideoPicture::doviPlain): the SDR output's, or
+   // the engine's HDR10 for PLAIN_HDR10.
+   unsigned char m_dvPlainVideo = 0;
+-- 
+2.53.0
+
