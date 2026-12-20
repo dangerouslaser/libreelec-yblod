@@ -9,8 +9,9 @@
 # variant ahead) and at picture 30 (after):
 #   1. no submit from the change on takes longer than BOUND ms (default 8:
 #      half a refresh at 60 Hz);
-#   2. the last picture equals a run with the change set from the start
-#      (the change took effect);
+#   2. the last picture, after SETTLE ms without pictures (default 5000: the
+#      time a busy machine takes to make the variants), equals a run with
+#      the change set from the start (the change took effect);
 #   3. the picture at the change is the one without it or the one with it
 #      (a picture shown while its variant is made is the last one's).
 # zoom is Kodi's: a crop with its destination and the view-mode toast at the
@@ -22,6 +23,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 YL=${1:?usage: change-check.sh YL_CLIP}
 BOUND=${BOUND:-8}
+SETTLE=${SETTLE:-5000}
 FRAMES=48
 if [ -x "$HERE/dvvk-bench" ]; then BENCH=${BENCH:-$HERE/dvvk-bench}; else BENCH=${BENCH:-dvvk-bench}; fi
 WORK=${WORK:-/tmp/dvvk-change}
@@ -34,7 +36,7 @@ run() {
   shift
   rm -rf "${WORK:?}/cache-$r"
   mkdir -p "$WORK/cache-$r"
-  XDG_CACHE_HOME=$WORK/cache-$r "$BENCH" --frames $FRAMES --rate 24 --mode none --dump "$WORK/$r" "$@" "$YL" \
+  XDG_CACHE_HOME=$WORK/cache-$r "$BENCH" --frames $FRAMES --rate 24 --settle $SETTLE --mode none --dump "$WORK/$r" "$@" "$YL" \
     > "$WORK/$r.log" 2>&1 || { echo "FAIL $r: dvvk-bench failed (log $WORK/$r.log)"; bad=1; }
 }
 head -c $((3840 * 2160 * 4)) /dev/zero > "$WORK/toast.bgra"

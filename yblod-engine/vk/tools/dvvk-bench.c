@@ -10,6 +10,8 @@
  *     --frames N         pictures (default 240)
  *     --start S          seconds into the file
  *     --rate HZ          submit rate (default 23.976; 0: as fast as possible)
+ *     --settle MS        MS ms without a picture before the last one (the
+ *                        pipelines the engine asked for made meanwhile)
  *     --canvas W,H       the engine's canvas (dvvk_create_canvas; default
  *                        3840,2160): the output buffers', the overlay
  *                        file's and the dumps' size
@@ -574,7 +576,7 @@ int main(int argc, char **argv)
     const char *metadata_prefix = NULL, *planes_prefix = NULL;
     int lean = 0;
     uint64_t lean_modifier = DRM_FORMAT_MOD_INVALID, ov_modifier = DRM_FORMAT_MOD_INVALID;
-    double start = 0, rate = 23.976, white = 203.0, black = 0;
+    double start = 0, rate = 23.976, white = 203.0, black = 0, settle = 0;
     unsigned sdr_flags = 0, sdr_gamma = 0;
     /* lldv, --target: the display */
     double peak = 1000.0;
@@ -608,6 +610,8 @@ int main(int argc, char **argv)
             start = atof(argv[++i]);
         else if (!strcmp(argv[i], "--rate") && i + 1 < argc)
             rate = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--settle") && i + 1 < argc)
+            settle = atof(argv[++i]);
         else if (!strcmp(argv[i], "--dest") && i + 1 < argc) {
             if (sscanf(argv[++i], "%u,%u,%u,%u", &dx, &dy, &dwid, &dhei) != 4)
                 return fprintf(stderr, "--dest X,Y,W,H\n"), 2;
@@ -1116,6 +1120,10 @@ int main(int argc, char **argv)
             return fprintf(stderr, "dvvk_set_scaler failed\n"), 1;
         if (have_view && view_from && n == view_from && dvvk_set_view(e, &view))
             return fprintf(stderr, "dvvk_set_view failed\n"), 1;
+        if (settle > 0 && n == frames - 1) {
+            sleep_until(now_ms() + settle);
+            t_next = now_ms();
+        }
         if (period > 0)
             sleep_until(t_next);
         t_next += period;

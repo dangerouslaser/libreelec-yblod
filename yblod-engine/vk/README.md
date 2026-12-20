@@ -438,8 +438,9 @@ shift crop the picture, and brightness and contrast change it.
   28yl-p81.mkv` (an empty pipeline cache, 24 pictures a second): no submit
   over 8 ms after a view, brightness and contrast, FSR 1, or Kodi's zoom
   (a crop with its destination and the toast, after CB1's contract) set at
-  picture 2 or 30; the last picture as with it from the start, and the one
-  at the change either the one without it or the one with it.
+  picture 2 or 30; the last picture (5 s after the one before it, so the
+  variants are made) as with it from the start, and the one at the change
+  either the one without it or the one with it.
 - *Checks.* Without a view every code path is the one before it (golden,
   the strict SDR hashes and the HDR10 dumps are unchanged). `tools/view-check.sh
   28yl-p81.mkv` with `dvvk-view-compare`: a neutral view gives the bytes of
@@ -506,7 +507,7 @@ headless; `--flip` for Kodi's GUI framebuffer, `--el-scaler`, `--output hdr10|hd
 `golden.sha256` (the byte-for-byte oracle; runs in the image's root, busybox
 included), `scaler-check.sh` with `dvvk-scaler-compare` and `scaler.sha256`,
 `view-check.sh` with `dvvk-view-compare`, `lean-check.sh`,
-`change-check.sh` (`--view-from`, `--view-dest`, `--overlay-from`),
+`change-check.sh` (`--view-from`, `--view-dest`, `--overlay-from`, `--settle`),
 `dvvk-routes`, `dvvk-fence`, `vkprobe`, `dvvk-prepare`, and the
 `dvvk-interop` binary in the crate. `cargo test` covers plan.c's packets, CB1's
 order and ids, CM4, pack selection, damage and the ABI layouts (CPU only).
