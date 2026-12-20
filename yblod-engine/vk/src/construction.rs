@@ -48,8 +48,13 @@ pub(crate) trait Resource {
 // the normal destructors so rollback ordering cannot diverge from teardown.
 impl Resource for Pipeline {
     fn rollback(&self) -> Action {
-        let copy =
-            Self { set_layout: self.set_layout, layout: self.layout, pipeline: self.pipeline, bindings: Vec::new() };
+        let copy = Self {
+            set_layout: self.set_layout,
+            layout: self.layout,
+            pipeline: self.pipeline,
+            bindings: Vec::new(),
+            bind_point: self.bind_point,
+        };
         Box::new(move |d| copy.destroy(d))
     }
 }

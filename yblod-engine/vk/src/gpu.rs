@@ -1,5 +1,6 @@
-//! Small Vulkan helpers: compute pipelines from the built-in SPIR-V, host
-//! buffers, descriptor writes and one-shot command submission.
+//! Small Vulkan helpers: compute pipelines (and the lean pass's graphics one)
+//! from the built-in SPIR-V, host buffers, descriptor writes and one-shot
+//! command submission.
 
 use crate::device::{Device, Error, Result};
 use ash::vk;
@@ -56,6 +57,7 @@ pub struct Pipeline {
     pub layout: vk::PipelineLayout,
     pub pipeline: vk::Pipeline,
     pub bindings: Vec<vk::DescriptorType>,
+    pub bind_point: vk::PipelineBindPoint,
 }
 
 impl Pipeline {
@@ -201,7 +203,128 @@ impl Pipeline {
             );
         }
         prepare_completed();
-        Ok(Pipeline { set_layout, layout, pipeline, bindings: bindings.to_vec() })
+        Ok(Pipeline {
+            set_layout,
+            layout,
+            pipeline,
+            bindings: bindings.to_vec(),
+            bind_point: vk::PipelineBindPoint::COMPUTE,
+        })
+    }
+
+    /// A graphics pipeline of one triangle list, no vertex input, drawn with
+    /// dynamic rendering into one colour attachment of `format` (viewport
+    /// and scissor dynamic). The bindings and push constants are the
+    /// fragment shader's.
+    pub fn new_graphics(
+        d: &Device,
+        vertex: &str,
+        fragment: &str,
+        bindings: &[vk::DescriptorType],
+        push_bytes: u32,
+        format: vk::Format,
+    ) -> Result<Self> {
+        let stage = vk::ShaderStageFlags::FRAGMENT;
+        let b: Vec<_> = bindings
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i as u32)
+                    .descriptor_type(*t)
+                    .descriptor_count(1)
+                    .stage_flags(stage)
+            })
+            .collect();
+        let mut made = Pipeline {
+            set_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+            bindings: bindings.to_vec(),
+            bind_point: vk::PipelineBindPoint::GRAPHICS,
+        };
+        let mut modules = [vk::ShaderModule::null(); 2];
+        let result = (|| -> Result<()> {
+            for (m, name) in modules.iter_mut().zip([vertex, fragment]) {
+                let code = spirv(name)?;
+                *m = unsafe { d.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }?;
+            }
+            made.set_layout = unsafe {
+                d.device.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default()
+                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+                        .bindings(&b),
+                    None,
+                )
+            }?;
+            let ranges = [vk::PushConstantRange::default().stage_flags(stage).offset(0).size(push_bytes.max(4))];
+            let layouts = [made.set_layout];
+            made.layout = unsafe {
+                d.device.create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges),
+                    None,
+                )
+            }?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(modules[0])
+                    .name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default().stage(stage).module(modules[1]).name(c"main"),
+            ];
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let assembly =
+                vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .line_width(1.0);
+            let multisample =
+                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let attachments = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(
+                vk::ColorComponentFlags::R
+                    | vk::ColorComponentFlags::G
+                    | vk::ColorComponentFlags::B
+                    | vk::ColorComponentFlags::A,
+            )];
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let formats = [format];
+            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+            let info = [vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .multisample_state(&multisample)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(made.layout)
+                .push_next(&mut rendering)];
+            made.pipeline = match unsafe { d.device.create_graphics_pipelines(d.pipeline_cache, &info, None) } {
+                Ok(p) => p[0],
+                Err((partial, e)) => {
+                    for p in partial {
+                        unsafe { d.device.destroy_pipeline(p, None) };
+                    }
+                    return Err(Error::Vk(e));
+                }
+            };
+            Ok(())
+        })();
+        for m in modules {
+            unsafe { d.device.destroy_shader_module(m, None) };
+        }
+        match result {
+            Ok(()) => Ok(made),
+            Err(e) => {
+                made.destroy(d);
+                Err(e)
+            }
+        }
     }
 
     pub fn destroy(&self, d: &Device) {
@@ -273,7 +396,7 @@ impl PushDescriptor {
             };
         }
         unsafe {
-            self.loader.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, p.layout, 0, &writes[..n]);
+            self.loader.cmd_push_descriptor_set(cmd, p.bind_point, p.layout, 0, &writes[..n]);
         }
     }
 }
@@ -590,7 +713,12 @@ pub fn foreign_buffer(d: &Device, cmd: vk::CommandBuffer, buffer: vk::Buffer, ac
 
 pub fn push_constants<T: Copy>(d: &Device, cmd: vk::CommandBuffer, p: &Pipeline, value: &T) {
     let bytes = unsafe { std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>()) };
-    unsafe { d.device.cmd_push_constants(cmd, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes) };
+    let stage = if p.bind_point == vk::PipelineBindPoint::GRAPHICS {
+        vk::ShaderStageFlags::FRAGMENT
+    } else {
+        vk::ShaderStageFlags::COMPUTE
+    };
+    unsafe { d.device.cmd_push_constants(cmd, p.layout, stage, 0, bytes) };
 }
 
 /// A small device image the host fills (Kodi's GUI LUTs for CB1's overlay):

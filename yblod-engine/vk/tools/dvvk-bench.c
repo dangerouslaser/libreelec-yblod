@@ -129,6 +129,20 @@
  *     --dump FILE        the last picture's XRGB8888 bytes
  *     --dump-at N[,M..]  dump picture N instead of the last; with several,
  *                        picture N goes to FILE.N
+ *     --lean             the lean pass (DVVK_FRAME_LEAN): the outputs are
+ *                        images (dvvk_set_output_image) allocated as a
+ *                        player's scanout buffers: GBM picks among the
+ *                        modifiers the card's primary plane takes for
+ *                        ARGB8888 (IN_FORMATS; printed); dumps are read
+ *                        back through gbm_bo_map, so with --dump the
+ *                        modifiers with an auxiliary (compression) plane
+ *                        are left out
+ *     --lean-modifier M  --lean with images of modifier M (hex; 0: linear)
+ *     --planes PREFIX    each dumped picture's decoded planes as PREFIX.N
+ *                        (the luma, then the chroma's Cb, Cr pairs, a sample
+ *                        a byte, or two little-endian bytes for a 10-bit
+ *                        video as decoded: the code << 6): dvvk-map-test
+ *                        --lean's input
  *     --metadata PREFIX  write the first --metadata-frames (default 2)
  *                        pictures' AVDOVIMetadata to PREFIX.N.bin and a line
  *                        each (N width height has_el nv12 top_left bytes) to
@@ -141,6 +155,11 @@
 #include <libavutil/mastering_display_metadata.h>
 #include <gbm.h>
 #include <drm_fourcc.h>
+#include <xf86drm.h>
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <xf86drmMode.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -184,6 +203,7 @@ struct bo {
     struct gbm_bo *bo;
     int fd;
     uint32_t stride;
+    int linear;
 };
 
 static uint32_t bo_format = GBM_FORMAT_ARGB8888;
@@ -218,7 +238,98 @@ static int make_bo(struct gbm_device *gbm, struct bo *b)
         return -1;
     b->fd = gbm_bo_get_fd(b->bo);
     b->stride = gbm_bo_get_stride(b->bo);
+    b->linear = 1;
     return b->fd < 0 ? -1 : 0;
+}
+
+/* The modifiers a primary plane of the card behind the render node takes
+ * for ARGB8888 (IN_FORMATS); 0 if none is found. */
+static int plane_modifiers(int render, uint64_t *mods, int max)
+{
+    drmDevicePtr dev = NULL, card_dev = NULL;
+    int n = 0;
+    if (drmGetDevice2(render, 0, &dev))
+        return 0;
+    for (int c = 0; c < 8 && !n; c++) {
+        char path[32];
+        snprintf(path, sizeof path, "/dev/dri/card%d", c);
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        if (!drmGetDevice2(fd, 0, &card_dev) && drmDevicesEqual(dev, card_dev) &&
+            !drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1)) {
+            drmModePlaneResPtr res = drmModeGetPlaneResources(fd);
+            for (uint32_t i = 0; res && i < res->count_planes && !n; i++) {
+                drmModeObjectPropertiesPtr props =
+                    drmModeObjectGetProperties(fd, res->planes[i], DRM_MODE_OBJECT_PLANE);
+                uint64_t type = 0, blob = 0;
+                for (uint32_t k = 0; props && k < props->count_props; k++) {
+                    drmModePropertyPtr pr = drmModeGetProperty(fd, props->props[k]);
+                    if (pr && !strcmp(pr->name, "type"))
+                        type = props->prop_values[k];
+                    else if (pr && !strcmp(pr->name, "IN_FORMATS"))
+                        blob = props->prop_values[k];
+                    drmModeFreeProperty(pr);
+                }
+                drmModeFreeObjectProperties(props);
+                drmModePropertyBlobPtr b = type == DRM_PLANE_TYPE_PRIMARY && blob
+                                               ? drmModeGetPropertyBlob(fd, (uint32_t)blob) : NULL;
+                drmModeFormatModifierIterator it = {0};
+                while (b && n < max && drmModeFormatModifierBlobIterNext(b, &it))
+                    if (it.fmt == DRM_FORMAT_ARGB8888)
+                        mods[n++] = it.mod;
+                drmModeFreePropertyBlob(b);
+            }
+            drmModeFreePlaneResources(res);
+        }
+        drmFreeDevice(&card_dev);
+        close(fd);
+    }
+    drmFreeDevice(&dev);
+    return n;
+}
+
+/* --lean's output image: GBM's choice among `mods`; its planes as
+ * dvvk_set_output_image takes them */
+static int make_image(struct gbm_device *gbm, struct bo *b, const uint64_t *mods, int count, dvvk_dmabuf *db)
+{
+    b->bo = gbm_bo_create_with_modifiers2(gbm, W, H, GBM_FORMAT_ARGB8888, mods, (unsigned)count,
+                                          GBM_BO_USE_RENDERING | (count > 1 ? GBM_BO_USE_SCANOUT : 0));
+    if (!b->bo)
+        return -1;
+    int planes = gbm_bo_get_plane_count(b->bo);
+    if (planes < 1 || planes > 4)
+        return -1;
+    *db = (dvvk_dmabuf){.width = (uint32_t)W, .height = (uint32_t)H, .format = DRM_FORMAT_ARGB8888,
+                        .modifier = gbm_bo_get_modifier(b->bo), .num_planes = (uint32_t)planes, .fd = {-1, -1, -1, -1}};
+    for (int i = 0; i < planes; i++) {
+        db->fd[i] = gbm_bo_get_fd_for_plane(b->bo, i);
+        db->offset[i] = gbm_bo_get_offset(b->bo, i);
+        db->stride[i] = gbm_bo_get_stride_for_plane(b->bo, i);
+        if (db->fd[i] < 0)
+            return -1;
+    }
+    b->fd = db->fd[0];
+    b->stride = db->stride[0];
+    b->linear = db->modifier == DRM_FORMAT_MOD_LINEAR;
+    return 0;
+}
+
+/* --planes: a decoded picture's planes as the GPU reads them */
+static void dump_planes(const AVFrame *hw, const char *path)
+{
+    AVFrame *sw = av_frame_alloc();
+    FILE *f = NULL;
+    if (sw && av_hwframe_transfer_data(sw, hw, 0) == 0 && (f = fopen(path, "wb"))) {
+        int bytes = sw->format == AV_PIX_FMT_P010 ? 2 : 1;
+        for (int y = 0; y < hw->height; y++)
+            fwrite(sw->data[0] + (size_t)y * sw->linesize[0], 1, (size_t)hw->width * bytes, f);
+        for (int y = 0; y < hw->height / 2; y++)
+            fwrite(sw->data[1] + (size_t)y * sw->linesize[1], 1, (size_t)hw->width * bytes, f);
+        fclose(f);
+    } else
+        fprintf(stderr, "planes %s failed\n", path);
+    av_frame_free(&sw);
 }
 
 static int fill_bo(struct bo *b, const uint8_t *src)
@@ -254,6 +365,22 @@ static int read_bo(struct bo *b, uint8_t *dst)
 {
     uint32_t stride = 0;
     void *map = NULL;
+    /* a linear buffer through its dma-buf (gbm_bo_map crashes in some
+     * drivers' GBM, e.g. LibreELEC's radeonsi) */
+    if (b->linear) {
+        size_t off = gbm_bo_get_offset(b->bo, 0), len = off + (size_t)b->stride * H;
+        uint8_t *m = mmap(NULL, len, PROT_READ, MAP_SHARED, b->fd, 0);
+        if (m == MAP_FAILED)
+            return -1;
+        struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+        ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &sync);
+        for (int y = 0; y < H; y++)
+            memcpy(dst + (size_t)y * W * 4, m + off + (size_t)y * b->stride, W * 4);
+        sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &sync);
+        munmap(m, len);
+        return 0;
+    }
     uint8_t *p = gbm_bo_map(b->bo, 0, 0, W, H, GBM_BO_TRANSFER_READ, &stride, &map);
     if (!p)
         return -1;
@@ -312,7 +439,9 @@ int main(int argc, char **argv)
     dvvk_view view = {{0, 0, 0, 0}, 0.0f, 1.0f, {0, 0}};
     uint32_t last_dm_status = UINT32_MAX;
     int dump_at[MAX_DUMPS], dumps = 0, dumped = 0, metadata_frames = 2;
-    const char *metadata_prefix = NULL;
+    const char *metadata_prefix = NULL, *planes_prefix = NULL;
+    int lean = 0;
+    uint64_t lean_modifier = DRM_FORMAT_MOD_INVALID;
     double start = 0, rate = 23.976, white = 203.0, black = 0;
     unsigned sdr_flags = 0, sdr_gamma = 0;
     /* lldv, --target: the display */
@@ -405,6 +534,12 @@ int main(int argc, char **argv)
                 dump_at[dumps++] = atoi(t);
         } else if (!strcmp(argv[i], "--metadata") && i + 1 < argc)
             metadata_prefix = argv[++i];
+        else if (!strcmp(argv[i], "--lean"))
+            lean = 1;
+        else if (!strcmp(argv[i], "--lean-modifier") && i + 1 < argc)
+            lean = 1, lean_modifier = strtoull(argv[++i], NULL, 16);
+        else if (!strcmp(argv[i], "--planes") && i + 1 < argc)
+            planes_prefix = argv[++i];
         else if (!strcmp(argv[i], "--metadata-frames") && i + 1 < argc)
             metadata_frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cm4") && i + 1 < argc) {
@@ -514,9 +649,27 @@ int main(int argc, char **argv)
     int drm = open(node, O_RDWR | O_CLOEXEC);
     struct gbm_device *gbm = gbm_create_device(drm);
     struct bo out[SLOTS], ov[2] = {0};
+    dvvk_dmabuf images[SLOTS];
+    uint64_t mods[64] = {lean_modifier};
+    int nmods = 1;
+    if (lean && lean_modifier == DRM_FORMAT_MOD_INVALID && !(nmods = plane_modifiers(drm, mods, 64)))
+        return fprintf(stderr, "dvvk-bench: --lean: no primary plane's modifiers (--lean-modifier)\n"), 1;
+    /* gbm_bo_map does not resolve compression another API wrote: dumps
+     * leave out the modifiers with an auxiliary plane */
+    if (lean && dump && lean_modifier == DRM_FORMAT_MOD_INVALID) {
+        int kept = 0;
+        for (int i = 0; i < nmods; i++)
+            if (gbm_device_get_format_modifier_plane_count(gbm, GBM_FORMAT_ARGB8888, mods[i]) == 1)
+                mods[kept++] = mods[i];
+        if (!(nmods = kept))
+            return fprintf(stderr, "dvvk-bench: --lean: no modifier without an auxiliary plane to dump\n"), 1;
+    }
     for (int i = 0; i < SLOTS; i++)
-        if (make_bo(gbm, &out[i]))
+        if (lean ? make_image(gbm, &out[i], mods, nmods, &images[i]) : make_bo(gbm, &out[i]))
             return fprintf(stderr, "gbm_bo_create failed\n"), 1;
+    if (lean)
+        printf("dvvk-bench: --lean: output images of modifier %#llx, %u plane(s)\n",
+               (unsigned long long)images[0].modifier, images[0].num_planes);
 
     dvvk_engine *e = NULL;
     if (W == 3840 && H == 2160 ? dvvk_create(drm, dec.display, &e)
@@ -548,7 +701,8 @@ int main(int argc, char **argv)
     if (have_view && !view_from && dvvk_set_view(e, &view))
         return fprintf(stderr, "dvvk_set_view failed\n"), 1;
     for (int i = 0; i < SLOTS; i++)
-        if (dvvk_set_output(e, (uint32_t)i, out[i].fd, out[i].stride))
+        if (lean ? dvvk_set_output_image(e, (uint32_t)i, &images[i])
+                 : dvvk_set_output(e, (uint32_t)i, out[i].fd, out[i].stride))
             return fprintf(stderr, "dvvk_set_output failed\n"), 1;
 
     if (use_overlay) {
@@ -815,7 +969,8 @@ int main(int argc, char **argv)
                                  .dm_options = DVVK_DM_OPTIONS(cm4, cm4_trigger, cm4_headroom, no_l2, tv_peak)},
                         .bl_surface = p.bl_surface, .el_surface = has_el ? p.el_surface : 0xffffffffu,
                         .metadata = md_data, .metadata_size = md_size, .output = (uint32_t)slot,
-                        .flags = (shows ? DVVK_FRAME_AUTO_OVERLAY : 0) | (desktop ? DVVK_FRAME_DESKTOP : 0)};
+                        .flags = (shows ? DVVK_FRAME_AUTO_OVERLAY : 0) | (desktop ? DVVK_FRAME_DESKTOP : 0) |
+                                 (lean ? DVVK_FRAME_LEAN : 0)};
         memcpy(f.plan.rgb_to_lms, rgb_to_lms, sizeof(rgb_to_lms));
         packet_id = (packet_id + 1) & 0xf;
         ov_before = shows;
@@ -869,6 +1024,10 @@ int main(int argc, char **argv)
                 else
                     snprintf(path, sizeof(path), "%s.%d", dump, n);
                 dump_bo(&out[slot], path);
+                if (planes_prefix) {
+                    snprintf(path, sizeof(path), "%s.%d", planes_prefix, n);
+                    dump_planes(p.bl, path);
+                }
                 dumped++;
             }
         n++;

@@ -18,7 +18,7 @@ pub struct DvvkFrame {
     pub metadata: *const u8,
     pub metadata_size: usize,
     pub output: u32,
-    pub flags: u32, // DVVK_FRAME_AUTO_OVERLAY, DVVK_FRAME_DESKTOP
+    pub flags: u32, // DVVK_FRAME_AUTO_OVERLAY, DVVK_FRAME_DESKTOP, DVVK_FRAME_LEAN
     pub release_wait: u64,
 }
 
@@ -140,6 +140,22 @@ pub unsafe extern "C" fn dvvk_set_output(e: *mut Engine, slot: u32, fd: i32, str
     })
 }
 
+/// dvvk_set_output_image (optional symbol): output `slot` as an image the
+/// lean pass draws into.
+/// # Safety
+/// `e` from dvvk_create; `buf` valid for the call (its fds dup'd).
+#[no_mangle]
+pub unsafe extern "C" fn dvvk_set_output_image(e: *mut Engine, slot: u32, buf: *const crate::overlay::Dmabuf) -> i32 {
+    let Some(b) = buf.as_ref() else { return DVVK_INVALID };
+    with_engine(e, "output image", DVVK_INVALID, DVVK_BACKEND, |e| match e.set_output_image(slot, b) {
+        Ok(()) => 0,
+        Err(err) => {
+            log_error("output image", err);
+            DVVK_UNSUPPORTED
+        }
+    })
+}
+
 fn frame_in(f: &DvvkFrame) -> Option<FrameIn<'_>> {
     Some(FrameIn {
         plan: f.plan,
@@ -149,6 +165,7 @@ fn frame_in(f: &DvvkFrame) -> Option<FrameIn<'_>> {
         output: f.output,
         auto_overlay: f.flags & 1 != 0,
         desktop: f.flags & 2 != 0,
+        lean: f.flags & 4 != 0,
         release_wait: f.release_wait,
     })
 }

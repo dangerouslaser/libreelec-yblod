@@ -40,6 +40,13 @@ typedef struct {
  * film's per-scene metadata: the film is a small part of a frame the desktop
  * fills (docs/research/media-following-colour.md). */
 #define DVVK_FRAME_DESKTOP 2u
+/* The lean pass: the frame drawn by one fragment pass into an output image
+ * (dvvk_set_output_image), when the pass takes it: an SDR video
+ * (DVVK_SDR_VIDEO) to SDR output, a single layer, no overlay, no view (crop,
+ * brightness, contrast), a resized picture resized bilinearly. -2 otherwise:
+ * render it without the flag into an output buffer. A frame without the
+ * flag into an output image: -2. */
+#define DVVK_FRAME_LEAN 4u
 
 typedef struct {
     int32_t x, y;                 /* destination in the canvas */
@@ -92,6 +99,11 @@ int dvvk_create(int drm_fd, void *va_display, dvvk_engine **out);
 int dvvk_create_canvas(int drm_fd, void *va_display, uint32_t width, uint32_t height, dvvk_engine **out);
 /* dmabuf_fd: a linear XRGB8888 buffer of the canvas's size. */
 int dvvk_set_output(dvvk_engine *, uint32_t slot, int dmabuf_fd, uint32_t stride);
+/* An optional symbol: output `slot` as an image of the canvas's size,
+ * XRGB8888 or ARGB8888 with any modifier the device renders to, for
+ * DVVK_FRAME_LEAN frames (it replaces the slot's buffer, and
+ * dvvk_set_output an image). -2: not one the engine draws into. */
+int dvvk_set_output_image(dvvk_engine *, uint32_t slot, const dvvk_dmabuf *);
 /* 0: the picture is in the output; > 0 never; < 0: a dv_status (-2: not this
  * engine's frame, show an ordinary picture; -8: engine failure). */
 int dvvk_render_sync(dvvk_engine *, const dvvk_frame *, uint32_t *error_flags);

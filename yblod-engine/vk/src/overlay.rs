@@ -327,7 +327,17 @@ impl Sources {
             if fd < 0 {
                 return Err(Error::Unsupported("dup of overlay dmabuf failed".into()));
             }
-            let image = match dmabuf::import_image(d, fd, &planes, b.modifier, format, b.width, b.height, alpha_one) {
+            let image = match dmabuf::import_image(
+                d,
+                fd,
+                &planes,
+                b.modifier,
+                format,
+                b.width,
+                b.height,
+                alpha_one,
+                vk::ImageUsageFlags::SAMPLED,
+            ) {
                 Ok(image) => image,
                 Err(e) => {
                     unsafe {

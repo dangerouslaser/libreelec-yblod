@@ -1,4 +1,6 @@
-// Compiles shaders/*.comp to SPIR-V with the system glslc (shaderc).
+// Compiles shaders/*.comp, *.vert and *.frag to SPIR-V with the system glslc
+// (shaderc). A compute shader is named by its stem, the others by their file
+// name.
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
@@ -9,10 +11,12 @@ fn main() {
     let mut names = Vec::new();
     for entry in fs::read_dir("shaders").unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("comp") {
-            continue;
-        }
-        let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
+        let stem = match path.extension().and_then(|e| e.to_str()) {
+            Some("comp") => path.file_stem(),
+            Some("vert" | "frag") => path.file_name(),
+            _ => continue,
+        };
+        let stem = stem.unwrap().to_str().unwrap().to_owned();
         let spv = out.join(format!("{stem}.spv"));
         let status = Command::new(&glslc)
             .args(["--target-env=vulkan1.3", "-O", "-Werror", "-Ishaders/common"])
