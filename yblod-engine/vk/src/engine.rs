@@ -44,12 +44,30 @@ pub struct FrameIn<'a> {
     /// Desktop mode: static graphics display management (the film is a small
     /// part of a frame the desktop fills).
     pub desktop: bool,
+    /// The lean pass (submit_lean), into an output image.
+    pub lean: bool,
 }
 
 pub struct Output {
     buffer: dmabuf::ImportedBuffer,
     stride: u32,
     fd: i32, // a dup, for the implicit fence
+}
+
+/// An output image (set_output_image), which only the lean pass draws into.
+pub struct OutputImage {
+    image: dmabuf::ImportedImage,
+    fd: i32, // a dup, for the implicit fence
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LeanPush {
+    placement: [u32; 4],
+    area: [u32; 4],
+    scale: [f32; 2],
+    code_scale: f32,
+    top_left: u32,
 }
 
 #[repr(C)]
@@ -995,6 +1013,10 @@ pub struct Engine {
     ymap: DeviceBuffer,
     surfaces: HashMap<u32, va::SurfaceImport>,
     outputs: Vec<Option<Output>>,
+    // the slots whose output is an image (a slot has one kind or the other)
+    output_images: Vec<Option<OutputImage>>,
+    // the lean pass, made on its first frame
+    lean: Option<Pipeline>,
     shot: OneShot,
     resize_key: Option<[u32; 5]>,
     plan: Box<Plan>,
@@ -1558,6 +1580,8 @@ impl Engine {
             ymap,
             surfaces: HashMap::new(),
             outputs: Vec::new(),
+            output_images: Vec::new(),
+            lean: None,
             shot,
             resize_key: None,
             plan: Plan::boxed(),
@@ -1655,13 +1679,87 @@ impl Engine {
             }
             return Err(e);
         }
+        self.clear_slot(slot);
+        self.outputs[slot] = Some(Output { buffer, stride, fd: retained_fd });
+        Ok(())
+    }
+
+    /// Output slot `slot` as an image of the canvas's size (XRGB8888 or
+    /// ARGB8888 with any modifier the device renders to): only lean frames
+    /// (submit_lean) go into it.
+    pub fn set_output_image(&mut self, slot: u32, b: &overlay::Dmabuf) -> Result<()> {
+        if !self.d.draws {
+            return Err(Error::Unsupported("the lean pass: no graphics queue or dynamic rendering".into()));
+        }
+        if [b.width, b.height] != self.canvas || !(1..=4).contains(&b.num_planes) {
+            return Err(Error::Unsupported("output image size or planes".into()));
+        }
+        let format = match b.format {
+            0x3432_5241 | 0x3432_5258 => vk::Format::B8G8R8A8_UNORM, // AR24, XR24
+            f => return Err(Error::Unsupported(format!("output image format {f:#010x}"))),
+        };
+        let inode = va::dmabuf_inode(b.fd[0]);
+        if inode == 0 || (0..b.num_planes as usize).any(|i| va::dmabuf_inode(b.fd[i]) != inode || b.stride[i] == 0) {
+            return Err(Error::Unsupported("output image plane fd/stride".into()));
+        }
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+            .drm_format_modifier(b.modifier)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(usage)
+            .push_next(&mut modifier_info);
+        let mut props = vk::ImageFormatProperties2::default();
+        if unsafe { self.d.instance.get_physical_device_image_format_properties2(self.d.physical, &info, &mut props) }
+            .is_err()
+        {
+            return Err(Error::Unsupported(format!("rendering into modifier {:#x}", b.modifier)));
+        }
+        let fd = unsafe { libc::fcntl(b.fd[0], libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(Error::Unsupported("dup of output dmabuf failed".into()));
+        }
+        let planes: Vec<(u64, u64)> =
+            (0..b.num_planes as usize).map(|i| (u64::from(b.offset[i]), u64::from(b.stride[i]))).collect();
+        let image =
+            match dmabuf::import_image(&self.d, fd, &planes, b.modifier, format, b.width, b.height, false, usage) {
+                Ok(i) => i,
+                Err(e) => {
+                    unsafe { libc::close(fd) };
+                    return Err(e);
+                }
+            };
+        if let Err(e) = self.idle_checked() {
+            image.destroy(&self.d);
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        let slot = slot as usize;
+        self.clear_slot(slot);
+        self.output_images[slot] = Some(OutputImage { image, fd });
+        Ok(())
+    }
+
+    /// Slot `slot` emptied (the GPU idle) and allocated in both kinds.
+    fn clear_slot(&mut self, slot: usize) {
+        if self.outputs.len() <= slot {
+            self.outputs.resize_with(slot + 1, || None);
+        }
+        if self.output_images.len() <= slot {
+            self.output_images.resize_with(slot + 1, || None);
+        }
         if let Some(old) = self.outputs[slot].take() {
             old.buffer.destroy(&self.d);
             unsafe { libc::close(old.fd) };
         }
-        self.outputs[slot] = Some(Output { buffer, stride, fd: retained_fd });
+        if let Some(old) = self.output_images[slot].take() {
+            old.image.destroy(&self.d);
+            unsafe { libc::close(old.fd) };
+        }
         self.damage.invalidate(slot);
-        Ok(())
     }
 
     /// The canvas (width, height).
@@ -2976,6 +3074,11 @@ impl Engine {
             slot: f.output,
             ..Deadline::default()
         });
+        let image = self.output_images.get(f.output as usize).is_some_and(|o| o.is_some());
+        if f.lean || image {
+            // a lean frame goes into an output image, any other into a buffer
+            return if f.lean && image { self.submit_lean(f, ci) } else { Ok((-2, 0)) };
+        }
         // The frame as asked (the view and scaler set since, the player's
         // geometry and overlay as they are) where its pack variant is made;
         // else, while the maker makes it, the last frame's view, scaler and
@@ -3188,6 +3291,210 @@ impl Engine {
         }
         self.prev_overlay = self.plan.overlay_visible != 0;
         Ok((0, ticket))
+    }
+
+    /// A lean frame (DVVK_FRAME_LEAN) into context `ci`: planned as any,
+    /// then drawn by the lean pass (lean.frag) into its output image when the
+    /// pass takes it: an SDR video to SDR output, a single layer, no overlay
+    /// and no view, the picture resized bilinearly if at all. -2 otherwise
+    /// (the caller renders it the usual way, into an output buffer).
+    fn submit_lean(&mut self, f: &FrameIn, ci: usize) -> Result<(i32, u64)> {
+        let shown = (self.view, self.scaler);
+        let asked = (self.view_next.unwrap_or(self.view), self.scaler_next.unwrap_or(self.scaler));
+        self.plan_saved.copy_from(&self.plan_state);
+        let status = self.plan_as(f, asked, None, None)?;
+        let taken = status == 0
+            && self.map.as_ref().is_some_and(|m| m.sdr_video())
+            && self.plan.route != plan::ROUTE_DUAL
+            && self.plan.overlay_visible == 0
+            && !self.viewed()
+            && self.frame_scaler() == crate::scaler::DVVK_SCALER_BILINEAR;
+        if !taken {
+            (self.view, self.scaler) = shown;
+            self.plan_state.copy_from(&self.plan_saved);
+            return Ok((if status != 0 { status } else { -2 }, 0));
+        }
+        if self.view_next == Some(self.view) {
+            self.view_next = None;
+        }
+        if self.scaler_next == Some(self.scaler) {
+            self.scaler_next = None;
+        }
+        if self.lean.is_none() {
+            let sampled = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
+            let storage = vk::DescriptorType::STORAGE_BUFFER;
+            self.lean = Some(Pipeline::new_graphics(
+                &self.d,
+                "lean.vert",
+                "lean.frag",
+                &[sampled, sampled, storage, storage],
+                std::mem::size_of::<LeanPush>() as u32,
+                vk::Format::B8G8R8A8_UNORM,
+            )?);
+            self.d.save_pipeline_cache();
+        }
+        if let Some(b) = &self.boost {
+            b.frame();
+        }
+        let (w, h) = (self.plan.width, self.plan.height);
+        self.surface(f.bl_surface, w, h)?;
+        let mut waits = Waits::default();
+        if let Some(s) = self.decode_wait(ci, 0, f.bl_surface)? {
+            waits.push(s);
+        }
+        if let Some(t) = self.ring[ci].deadline.as_mut() {
+            t.prepare_ms = (monotonic_ns() - t.begin_ns) as f64 / 1e6 - t.ring_ms;
+            t.decode_waits = waits.len();
+        }
+        let result = self.record_lean(f, ci, waits.as_slice());
+        let ticket = match result {
+            Ok(ticket) => ticket,
+            Err(e) => {
+                self.submission_failed = true;
+                return Err(e);
+            }
+        };
+        if let Some(t) = self.ring[ci].deadline.as_mut() {
+            t.return_ns = monotonic_ns();
+        }
+        self.ring[ci].ticket = ticket;
+        self.ring[ci].plan_ms = self.last_plan_ms;
+        self.next = (ci + 1) % RING;
+        self.prev_overlay = false;
+        Ok((0, ticket))
+    }
+
+    fn record_lean(&mut self, f: &FrameIn, ci: usize, waits: &[vk::Semaphore]) -> Result<u64> {
+        let p = &*self.plan;
+        let map = self.map.as_ref().ok_or(Error::Missing("the map"))?;
+        let tables = self.map_tables.as_ref().ok_or(Error::Missing("the map's tables"))?.buffer;
+        let out = self.output_images[f.output as usize].as_ref().ok_or(Error::Missing("output image"))?;
+        let (out_image, out_view, out_fd) = (out.image.image, out.image.view, out.fd);
+        let bl = &self.surfaces[&f.bl_surface];
+        let (luma, chroma) = (&bl.luma, &bl.chroma);
+        let ctx = &mut self.ring[ci];
+        ctx.map_params.bytes_mut()[..map.gpu.bytes.len()].copy_from_slice(&map.gpu.bytes);
+        ctx.error.bytes_mut()[..4].copy_from_slice(&0u32.to_le_bytes());
+        ctx.gui_error.bytes_mut()[..4].copy_from_slice(&0u32.to_le_bytes());
+        ctx.hdr10plus = None;
+        ctx.bounds_generation = None;
+        ctx.verified = false;
+        ctx.prepared = false;
+        ctx.fel_stamped = false;
+        let push = LeanPush {
+            placement: p.placement,
+            area: p.active,
+            scale: [p.width as f32 / p.placement[2].max(1) as f32, p.height as f32 / p.placement[3].max(1) as f32],
+            // P010 holds a 10-bit code << 6 in 16 bits; the map takes 12-bit codes
+            code_scale: if bl.ten_bit { 65535.0 / 16.0 } else { 255.0 * 16.0 },
+            top_left: p.top_left,
+        };
+        let d = &self.d;
+        let cmd = ctx.cmd;
+        let query = ctx.query;
+        let map_params = ctx.map_params.buffer;
+        let pipe = self.lean.as_ref().unwrap();
+        unsafe {
+            d.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            d.device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+        }
+        // DVVK_PROFILE: the pass is the pack's time (points 0 to 2 and the
+        // trace's 7 to 9 before it)
+        if let Some(q) = query {
+            unsafe {
+                d.device.cmd_reset_query_pool(cmd, q, 0, PROFILE_TOTAL_POINTS);
+                for point in [0, 7, 1, 8, 9, 2] {
+                    d.device.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::TOP_OF_PIPE, q, point);
+                }
+            }
+        }
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let planes = [luma.image, chroma.image].map(|image| {
+            vk::ImageMemoryBarrier2::default()
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .dst_queue_family_index(d.queue_family)
+                .image(image)
+                .subresource_range(range)
+        });
+        // every pixel is drawn: the image's contents before are not needed
+        let target = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .image(out_image)
+            .subresource_range(range);
+        let before = [planes[0], planes[1], target];
+        let [canvas_w, canvas_h] = self.canvas;
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: canvas_w, height: canvas_h } };
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(out_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: canvas_w as f32,
+            height: canvas_h as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        // to the display (any queue family)
+        let after = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(d.queue_family)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+            .image(out_image)
+            .subresource_range(range)];
+        unsafe {
+            d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&before));
+            d.device.cmd_begin_rendering(
+                cmd,
+                &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachments),
+            );
+            d.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            d.device.cmd_set_scissor(cmd, 0, &[area]);
+            d.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe.pipeline);
+        }
+        self.push.bind(
+            cmd,
+            pipe,
+            &[
+                Bind::Sampled(luma.view, self.linear),
+                Bind::Sampled(chroma.view, self.linear),
+                Bind::Buffer(map_params),
+                Bind::Buffer(tables),
+            ],
+        );
+        gpu::push_constants(d, cmd, pipe, &push);
+        unsafe {
+            d.device.cmd_draw(cmd, 3, 1, 0, 0);
+            d.device.cmd_end_rendering(cmd);
+            if let Some(q) = query {
+                d.device.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, q, 3);
+            }
+            d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&after));
+        }
+        let wait_stage = vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
+        self.queue_frame(ci, waits, wait_stage, f.release_wait, out_fd, None)
     }
 
     fn record_submit(&mut self, f: &FrameIn, ci: usize, waits: &[vk::Semaphore], check: bool) -> Result<u64> {
@@ -3813,20 +4120,37 @@ impl Engine {
         }
         gpu::foreign_buffer(d, cmd, out_buffer, false);
         gpu::compute_to_host(d, cmd);
+        self.queue_frame(ci, waits, vk::PipelineStageFlags2::COMPUTE_SHADER, f.release_wait, out_fd, shell_read)
+    }
+    /// Ends frame `ci`'s commands and submits them, after `waits` (at
+    /// `wait_stage`) and the release point: its ticket, and its fence on the
+    /// output dmabuf `out_fd` (and on the overlay buffer it read) as an
+    /// implicit fence.
+    fn queue_frame(
+        &mut self,
+        ci: usize,
+        waits: &[vk::Semaphore],
+        wait_stage: vk::PipelineStageFlags2,
+        release_wait: u64,
+        out_fd: i32,
+        shell_read: Option<i32>,
+    ) -> Result<u64> {
+        let d = &self.d;
+        let cmd = self.ring[ci].cmd;
         unsafe { d.device.end_command_buffer(cmd)? };
         let ticket = self.ticket + 1;
         let mut wait_infos = [vk::SemaphoreSubmitInfo::default(); 4];
         let mut n_waits = 0;
         for &s in waits {
             wait_infos[n_waits] =
-                vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER);
+                vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(wait_stage);
             n_waits += 1;
         }
-        if let (Some(rel), true) = (self.release, f.release_wait > 0) {
+        if let (Some(rel), true) = (self.release, release_wait > 0) {
             wait_infos[n_waits] = vk::SemaphoreSubmitInfo::default()
                 .semaphore(rel)
-                .value(f.release_wait)
-                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER);
+                .value(release_wait)
+                .stage_mask(wait_stage);
             n_waits += 1;
         }
         let wait_infos = &wait_infos[..n_waits];
@@ -3848,7 +4172,7 @@ impl Engine {
             t.release_ready = self
                 .release
                 .map(|s| {
-                    unsafe { d.device.get_semaphore_counter_value(s) }.map(|v| v >= f.release_wait).unwrap_or(false)
+                    unsafe { d.device.get_semaphore_counter_value(s) }.map(|v| v >= release_wait).unwrap_or(false)
                 })
                 .unwrap_or(true);
             t.submit_ns = monotonic_ns();
@@ -4449,6 +4773,13 @@ impl Drop for Engine {
         for o in self.outputs.drain(..).flatten() {
             o.buffer.destroy(d);
             unsafe { libc::close(o.fd) };
+        }
+        for o in self.output_images.drain(..).flatten() {
+            o.image.destroy(d);
+            unsafe { libc::close(o.fd) };
+        }
+        if let Some(p) = &self.lean {
+            p.destroy(d);
         }
         for c in &self.ring {
             unsafe {

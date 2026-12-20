@@ -449,13 +449,42 @@ shift crop the picture, and brightness and contrast change it.
   formula exactly, brightness lifts every sample alike (0.1: 350 codes of
   12-bit limited range, 0.2: 701), both together exactly.
 
+**The lean pass** (ABI 3 still: a new optional symbol and frame flag).
+One fragment pass into an output image instead of the compute passes into a
+linear buffer, for what needs no more: so far an SDR video to SDR output.
+- *API.* `dvvk_set_output_image(engine, slot, &dmabuf)`: the slot's output
+  is an image of the canvas's size, XRGB8888 or ARGB8888, with any modifier
+  the device renders to (a scanout's tiled one: a fragment pass into a
+  linear target is slow). A frame with `DVVK_FRAME_LEAN` goes into such a
+  slot, any other into a buffer slot (-2 otherwise). The caller chooses the
+  pass frame by frame: the engine takes a lean frame if it is an SDR video
+  (`DVVK_SDR_VIDEO`) to SDR output with a single layer, no overlay and no
+  view, a resized one bilinearly, and returns -2 for anything else (render
+  it without the flag into a buffer). dvvk-bench: `--lean`, `--lean-modifier`.
+- *The pass.* `shaders/lean.frag`: the decoded planes through the hardware
+  sampler (luma at the pixel's centre, chroma at the same point with its
+  siting, left or top-left; edges clamped), then the SDR video map as the
+  pack has it (`dv_map.glsl`: the matrix, the display's codes, the dither,
+  the stream's black exact), black outside the picture. Its chroma is the
+  4:2:0 planes' own bilinear sample where the pack's is the tunnel's 4:2:2,
+  so the two agree exactly on an unscaled picture and differ at edges of a
+  resized one. A queue that draws and dynamic rendering are needed (the
+  engine's queue family is the first with compute: on Intel and AMD the
+  graphics one).
+- *Checks.* `tools/lean-check.sh` on sdr-video-clips.sh's videos (and a
+  top-left sited, a full-range and a BT.601 one): each picture against
+  `dvvk-map-test --lean`, the pass in double precision from the planes
+  `dvvk-bench --planes` writes, no sample more than one code off; a linear
+  image gives the tiled one's bytes. Every other pass is unchanged (golden,
+  the strict SDR hashes and the HDR10 dumps).
+
 Test tools (`tools/`, not in the image): `dvvk-bench` (the engine alone,
 headless; `--flip` for Kodi's GUI framebuffer, `--el-scaler`, `--output hdr10|hdr10plus|sdr`, `--hdr10-source`,
 `--canvas W,H`, `--source hdr10|hlg|sdr`; SDR's `--white`, `--black`, `--gamma22`,
 `--gamma G`, `--exact-black NITS`, `--bt2020`, `--limited`; `--scaler`) with `golden.sh` and
 `golden.sha256` (the byte-for-byte oracle; runs in the image's root, busybox
 included), `scaler-check.sh` with `dvvk-scaler-compare` and `scaler.sha256`,
-`view-check.sh` with `dvvk-view-compare`,
+`view-check.sh` with `dvvk-view-compare`, `lean-check.sh`,
 `change-check.sh` (`--view-from`, `--view-dest`, `--overlay-from`),
 `dvvk-routes`, `dvvk-fence`, `vkprobe`, `dvvk-prepare`, and the
 `dvvk-interop` binary in the crate. `cargo test` covers plan.c's packets, CB1's

@@ -49,6 +49,8 @@ pub struct Device {
     pub device: ash::Device,
     pub queue: vk::Queue,
     pub queue_family: u32,
+    /// The queue draws and dynamic rendering is on: the lean pass can run.
+    pub draws: bool,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub memory_fd: khr::external_memory_fd::Device,
     pub semaphore_fd: khr::external_semaphore_fd::Device,
@@ -157,6 +159,8 @@ impl Device {
             .iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
             .ok_or(Error::Missing("a compute queue"))? as u32;
+        let draws = families[queue_family as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS)
+            && f13.dynamic_rendering != 0;
 
         let features = vk::PhysicalDeviceFeatures::default().shader_int64(true).shader_int16(true);
         let mut e11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
@@ -205,6 +209,7 @@ impl Device {
             .synchronization2(true)
             // pack uses LocalSizeId specialization (SPIR-V 1.6).
             .maintenance4(true)
+            .dynamic_rendering(draws)
             .subgroup_size_control(subgroup_control);
         let priorities = [1.0f32];
         let queues =
@@ -269,6 +274,7 @@ impl Device {
             device,
             queue,
             queue_family,
+            draws,
             memory,
             name,
             driver,

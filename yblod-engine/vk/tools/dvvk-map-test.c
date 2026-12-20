@@ -80,6 +80,14 @@
  *     --active X0,Y0,X1,Y1  the picture's active area in the frame: the
  *                        engine's output is black outside it (default: the
  *                        frame's L5, or all of it)
+ *   The lean pass (DVVK_FRAME_LEAN: shaders/lean.frag), with --output sdr
+ *   --sdr-video and --out: its picture computed on the CPU in double
+ *   precision from the decoded planes, in the engine's output bytes:
+ *     --lean PLANES      a picture's planes (dvvk-bench --planes)
+ *     --picture W,H,BITS its size and depth (8 or 10)
+ *     --dest X,Y,W,H     where it is in the canvas (--size; --active: the
+ *                        film's area, default all of it)
+ *     --top-left         its chroma is sited top left (default: left)
  *   THRESH=C: the marking threshold in output codes (the engine's defaults:
  *   0.5, SDR 0.35); POINTS=N: the points of a cell the marking looks at (7,
  *   SDR and the display-targeted outputs 19).
@@ -101,6 +109,67 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* --lean: sample (x, y) of component c of a plane of pw x ph samples of
+ * `comps` components (edges clamped), as a 12-bit code */
+static double lean_texel(const unsigned char *pl, int bytes, int pw, int ph, int comps, int c, int x, int y)
+{
+    x = x < 0 ? 0 : x >= pw ? pw - 1 : x;
+    y = y < 0 ? 0 : y >= ph ? ph - 1 : y;
+    const size_t i = ((size_t)y * pw + x) * comps + c;
+    return bytes == 2 ? (pl[2 * i] | pl[2 * i + 1] << 8) / 16.0 : pl[i] * 16.0;
+}
+
+/* the bilinear sample at (u, v) in the plane's pixels (texel centres at
+ * i + 0.5), as the GPU's sampler takes it */
+static double lean_bilinear(const unsigned char *pl, int bytes, int pw, int ph, int comps, int c, double u, double v)
+{
+    u -= 0.5;
+    v -= 0.5;
+    const int x = (int)floor(u), y = (int)floor(v);
+    const double fx = u - x, fy = v - y;
+    return (1 - fy) * ((1 - fx) * lean_texel(pl, bytes, pw, ph, comps, c, x, y) +
+                       fx * lean_texel(pl, bytes, pw, ph, comps, c, x + 1, y)) +
+           fy * ((1 - fx) * lean_texel(pl, bytes, pw, ph, comps, c, x, y + 1) +
+                 fx * lean_texel(pl, bytes, pw, ph, comps, c, x + 1, y + 1));
+}
+
+/* --lean: the canvas (W x H, XRGB8888) as lean.frag draws it */
+static void lean_frame(const dvvk_map_gpu *g, const uint32_t *tables, const unsigned char *planes, const int pic[3],
+                       const int dest[4], const int area[4], int top_left, unsigned char *o, int W, int H)
+{
+    const int pw = pic[0], ph = pic[1], bytes = pic[2] > 8 ? 2 : 1;
+    const unsigned char *chroma = planes + (size_t)pw * ph * bytes;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            double c[3];
+            const int inside = x >= dest[0] && x >= area[0] && y >= dest[1] && y >= area[1] &&
+                               x < dest[0] + dest[2] && x < area[2] && y < dest[1] + dest[3] && y < area[3];
+            int black = 1;
+            if (inside) {
+                const double u = (x - dest[0] + 0.5) * pw / dest[2], v = (y - dest[1] + 0.5) * ph / dest[3];
+                const double cu = u * 0.5 + 0.25, cv = v * 0.5 + (top_left ? 0.25 : 0.0);
+                double codes[3] = {lean_bilinear(planes, bytes, pw, ph, 1, 0, u, v),
+                                   lean_bilinear(chroma, bytes, pw / 2, ph / 2, 2, 0, cu, cv),
+                                   lean_bilinear(chroma, bytes, pw / 2, ph / 2, 2, 1, cu, cv)};
+                for (int k = 0; k < 3; k++)
+                    black &= fabs(codes[k] - g->black_in[k]) < 0.25;
+                if (!black) {
+                    double rgb[3];
+                    dvvk_map_sample(g, tables, codes, rgb);
+                    for (int k = 0; k < 3; k++)
+                        c[k] = g->out_code[0] * rgb[k] + g->out_code[1];
+                }
+            }
+            unsigned char *p = o + ((size_t)y * W + x) * 4;
+            for (int k = 0; k < 3; k++) {
+                const double v = black ? (double)g->black_out[k] : c[k];
+                p[2 - k] = (unsigned char)dvvk_map_sdr_code(g, tables, (v - g->out_code[1]) / g->out_code[0],
+                                                            (uint32_t)x, (uint32_t)y);
+            }
+            p[3] = 0xff;
+        }
+}
 
 static void *load(const char *path, size_t *size)
 {
@@ -390,6 +459,8 @@ int main(int argc, char **argv)
 {
     int n = 65, samples = 200000, do_ramp = 0, do_rgb = 0, no_l1 = 0, l9 = -1, no_l6 = 0, pair_chroma = 0, plain = 0;
     const char *frame = NULL, *outpath = NULL, *src = NULL, *l1 = NULL, *overlay = NULL, *oracle = NULL;
+    const char *lean = NULL;
+    int picture[3] = {0, 0, 8}, dest[4] = {0, 0, 0, 0}, top_left = 0;
     dvvk_output_mode mode = {.mode = DVVK_OUTPUT_HDR10};
     /* the display-targeted outputs' display (--output lldv, --target) */
     float peak = 1000.0f, minimum = 0.0f;
@@ -473,6 +544,14 @@ int main(int argc, char **argv)
             plain = 1;
         else if (!strcmp(argv[i], "--pair-chroma"))
             pair_chroma = 1;
+        else if (!strcmp(argv[i], "--lean") && i + 1 < argc)
+            lean = argv[++i];
+        else if (!strcmp(argv[i], "--picture") && i + 1 < argc)
+            sscanf(argv[++i], "%d,%d,%d", &picture[0], &picture[1], &picture[2]);
+        else if (!strcmp(argv[i], "--dest") && i + 1 < argc)
+            sscanf(argv[++i], "%d,%d,%d,%d", &dest[0], &dest[1], &dest[2], &dest[3]);
+        else if (!strcmp(argv[i], "--top-left"))
+            top_left = 1;
         else if (!strcmp(argv[i], "--ramp"))
             do_ramp = 1;
         else if (!strcmp(argv[i], "--rgb"))
@@ -886,6 +965,26 @@ int main(int argc, char **argv)
                 free(layer);
             }
             free(fb);
+        }
+        if (lean && outpath && sdr) {
+            size_t psize;
+            unsigned char *planes = load(lean, &psize);
+            const size_t want = (size_t)picture[0] * picture[1] * 3 / 2 * (picture[2] > 8 ? 2 : 1);
+            if (!planes || picture[0] <= 0 || picture[1] <= 0 || dest[2] <= 0 || dest[3] <= 0 || psize < want)
+                return fprintf(stderr, "%s: can't read a %dx%d %d-bit picture's planes (--picture, --dest)\n", lean,
+                               picture[0], picture[1], picture[2]), 1;
+            const int area[4] = {active[0] < 0 ? 0 : active[0], active[1] < 0 ? 0 : active[1],
+                                 active[2] < 0 ? W : active[2], active[3] < 0 ? H : active[3]};
+            unsigned char *o = malloc((size_t)W * H * 4);
+            lean_frame(g, tables, planes, picture, dest, area, top_left, o, W, H);
+            FILE *f = fopen(outpath, "wb");
+            if (!f || fwrite(o, 1, (size_t)W * H * 4, f) != (size_t)W * H * 4)
+                return fprintf(stderr, "%s: can't write\n", outpath), 1;
+            fclose(f);
+            printf("  lean: %s, %dx%d %d-bit at %d,%d %dx%d, chroma %s\n", lean, picture[0], picture[1], picture[2],
+                   dest[0], dest[1], dest[2], dest[3], top_left ? "top left" : "left");
+            free(o);
+            free(planes);
         }
         free(cellf);
         free(lut);

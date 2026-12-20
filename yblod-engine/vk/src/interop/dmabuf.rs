@@ -205,7 +205,8 @@ pub fn import_buffer(d: &Device, fd: RawFd, size: u64) -> Result<ImportedBuffer>
 }
 
 /// A whole (possibly multi-plane, e.g. CCS) image from one dmabuf, for
-/// sampling: `planes` are the memory planes' (offset, pitch) on `fd`.
+/// sampling, or for `usage`'s other uses: `planes` are the memory planes'
+/// (offset, pitch) on `fd`.
 #[allow(clippy::too_many_arguments)] // the image's whole description, as Vulkan takes it
 pub fn import_image(
     d: &Device,
@@ -216,6 +217,7 @@ pub fn import_image(
     width: u32,
     height: u32,
     swizzle_alpha_one: bool,
+    usage: vk::ImageUsageFlags,
 ) -> Result<ImportedImage> {
     let layouts: Vec<_> = planes
         .iter()
@@ -240,7 +242,7 @@ pub fn import_image(
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(vk::ImageUsageFlags::SAMPLED)
+        .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
         .push_next(&mut explicit)
