@@ -465,7 +465,10 @@ HDR10 video to HDR10 output, either under the shell's GUI layer.
   bilinearly, and no overlay but the shell's 8-bit layer at the canvas's
   size, and returns -2 for anything else (subtitle bitmaps, the test
   picture, a linear or a scaled shell: render it without the flag into a
-  buffer). dvvk-bench: `--lean` (a refused picture into a buffer, the
+  buffer). The pass's pipeline is made by `dvvk_set_output_image`, and a
+  lean frame has the full pass's variants made ahead as a full frame
+  does, so neither change of pass makes a pipeline on the thread that
+  submits. dvvk-bench: `--lean` (a refused picture into a buffer, the
   change of pass timed), `--lean-modifier`, `--overlay-modifier`,
   `--view-every`.
 - *The pass.* `shaders/lean.frag`: the decoded planes through the hardware
