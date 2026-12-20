@@ -66,6 +66,8 @@ A new patch takes the next free number in its range.
 | `yblod-engine/patches/kodi/kodi-9975-dv-software-decoded-videos-are-not-logged-as-the-engines.patch` | Dolby Vision: a video decoded in software (hardware decoding off, or a stream VAAPI does not decode) logs that it plays through Kodi's renderer instead of an "Engine video" line; the engine takes VAAPI surfaces only | +3 / -1 |
 | `yblod-engine/patches/kodi/kodi-9976-dv-a-picture-prepared-and-not-presented-gives-its-slot-back.patch` | Dolby Vision: a picture prepared twice before a present (the GUI's stereoscopic 3D mode during a 2D video) gives the first one's scanout slot back; the slot stayed ready, every later picture was refused without a log line and the video stood still until the stop. A picture with no slot is logged with the slots' state | +18 / -1 |
 | `yblod-engine/patches/kodi/kodi-9977-dv-a-window-without-a-video-control-still-shows-the-gui.patch` | Dolby Vision: a window with no video control (an add-on's `xbmcgui.Window`, a skin window without a `videowindow`) over a video the engine shows has the picture prepared at its last place with `DVVK_FRAME_NO_PICTURE`, where the library takes it: the GUI over black, the video playing on. Nothing was committed, the TV held the last frame and the video stalled until a window drew it again | +72 / -1 |
+| `yblod-engine/patches/kodi/kodi-9978-dv-output-images-for-the-engines-lean-pass.patch` | Dolby Vision: while the engine shows SDR and HDR10 videos (dvbridge.enginevideo), each scanout slot gets an output image for the engine's lean pass (`dvvk_set_output_image`) in the layout the display plane scans out, or one without a compression plane if the engine does not draw into that; nothing is drawn into them yet. A Dolby Vision title gets them too while the setting is on, and leaves them unused (about 64 MB at 3840x2160) | +142 / -0 |
+| `yblod-engine/patches/kodi/kodi-9979-dv-sdr-and-hdr10-videos-through-the-engines-lean-pass.patch` | Dolby Vision: an SDR or HDR10 video shown as it is, outside the Master Reference contract, is drawn by the engine's lean pass (`DVVK_FRAME_LEAN`) into the slot's output image; a frame the engine refuses takes the full pass into the slot's buffer, and the lean pass is not asked again until something the refusal may come from changes; the pass is logged when it changes | +85 / -7 |
 | `yblod/patches/kodi/kodi-9990-variable-refresh-rate.patch` | windowing: variable refresh rate (FreeSync) for refresh rate changes | +251 / -2 |
 
 The patches up to `kodi-9957` and `kodi-9990` add the 10538 lines and remove
@@ -79,7 +81,7 @@ written without touching the earlier files. `kodi-9909` and `kodi-9958` to
 9961 and 9962 a refused title and the video OSD's output choice, which
 took effect only with kodi-9967. `kodi-9910` and `kodi-9963` to `kodi-9968`
 came after 0.5.1, `kodi-9969` after 0.6.0, `kodi-9970` after 0.6.1,
-`kodi-9971` to `kodi-9977` after 0.6.2.
+`kodi-9971` to `kodi-9979` after 0.6.2.
 
 The three Dolby Vision patches of the SDR output change lines that 9950 to
 9957 added (132 of them); with them and 9909 the series was +11205 / -110

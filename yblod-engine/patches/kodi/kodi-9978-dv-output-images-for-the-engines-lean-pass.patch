@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dangerouslaser <bryan.hoban@gmail.com>
+Date: Sun, 20 Dec 2026 06:18:25 -0500
+Subject: [PATCH] Dolby Vision: output images for the engine's lean pass
+
+The lean pass draws only into images in a layout the display plane
+scans out (dvvk_set_output_image). While the engine shows the video
+(dvbridge.enginevideo or KODI_ENGINE_VIDEO=1), each scanout slot gets
+one beside its linear buffer, in the layout GBM picks from the plane's
+modifiers, or one without a compression plane if the engine does not
+draw into that. Nothing is drawn into them yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../VideoRenderers/DVPrivateScanout.cpp       | 25 ++++++++
+ .../VideoRenderers/DVPrivateScanout.h         | 10 +++
+ .../VideoRenderers/DVPrivateSource.cpp        | 61 +++++++++++++++++++
+ .../VideoRenderers/DVPrivateSource.h          |  4 ++
+ .../VideoRenderers/DVPrivateVulkan.cpp        | 36 +++++++++++
+ .../VideoRenderers/DVPrivateVulkan.h          |  6 ++
+ 6 files changed, 142 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.cpp
+index 2a6c19c03c..a8a75fb2b1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.cpp
+@@ -19,6 +19,30 @@ bool CDVPrivateScanout::Initialize(gbm_device* device, unsigned width, unsigned
+   }
+   return true;
+ }
++bool CDVPrivateScanout::InitializeImages(gbm_device* device, const std::vector<uint64_t>& modifiers)
++{
++  if (!m_initialized || !device || modifiers.empty() || m_image[0])
++    return false;
++  for (unsigned slot = 0; slot < m_buffers; ++slot)
++  {
++    m_image[slot] = gbm_bo_create_with_modifiers2(device, m_width, m_height, GBM_FORMAT_ARGB8888,
++        modifiers.data(), modifiers.size(), GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT);
++    if (!m_image[slot])
++    {
++      CloseImages();
++      return false;
++    }
++  }
++  return true;
++}
++void CDVPrivateScanout::CloseImages()
++{
++  for (gbm_bo*& image : m_image)
++  {
++    if (image) gbm_bo_destroy(image);
++    image = nullptr;
++  }
++}
+ bool CDVPrivateScanout::Begin(uint64_t frame, int64_t pts)
+ { return m_initialized && dv_scanout_slots_acquire(&m_slots,{frame,pts},&m_lease) == 0; }
+ bool CDVPrivateScanout::Written(dv_scanout_outcome outcome)
+@@ -50,6 +74,7 @@ bool CDVPrivateScanout::Close()
+     if (m_bo[slot]) gbm_bo_destroy(m_bo[slot]);
+     m_bo[slot]=nullptr;
+   }
++  CloseImages();
+   m_initialized=false;
+   return true;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h
+index fba7b23105..38981dfd57 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateScanout.h
+@@ -3,6 +3,8 @@
+ #include "dv_scanout_slots.h"
+ #include <gbm.h>
+ #include <cstddef>
++#include <cstdint>
++#include <vector>
+ 
+ /* The private scanout buffers the Vulkan engine writes (linear ARGB8888, the
+  * size of the display mode: the engine's canvas) and their ownership (dv_scanout_slots.h): which one may be
+@@ -15,6 +17,12 @@ class CDVPrivateScanout
+ public:
+   static constexpr unsigned kMaxBuffers = 3;
+   bool Initialize(gbm_device* device, unsigned width, unsigned height, unsigned buffers = 2);
++  /* Beside each buffer, an image for the engine's lean pass (dvvk_set_output_image): ARGB8888
++   * in the layout GBM picks among `modifiers` (the display plane's). The same slot state
++   * covers both. */
++  bool InitializeImages(gbm_device* device, const std::vector<uint64_t>& modifiers);
++  // Before any of them has been written.
++  void CloseImages();
+   unsigned Width() const { return m_width; }
+   unsigned Height() const { return m_height; }
+   bool Begin(uint64_t frame, int64_t pts);
+@@ -33,6 +41,7 @@ public:
+   bool Close();
+   unsigned Buffers() const { return m_buffers; }
+   gbm_bo* Buffer(unsigned slot) const { return m_bo[slot]; }
++  gbm_bo* Image(unsigned slot) const { return m_image[slot]; }
+   unsigned Slot() const { return m_lease.slot; }
+   unsigned Packet() const { return m_lease.packet_id; }
+   bool Refresh() const { return m_lease.refresh != 0; }
+@@ -50,4 +59,5 @@ private:
+   unsigned m_buffers{2};
+   unsigned m_width{0}, m_height{0};
+   gbm_bo* m_bo[kMaxBuffers]{};
++  gbm_bo* m_image[kMaxBuffers]{};
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
+index c1c7e5e538..7518ae6866 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.cpp
+@@ -8,10 +8,13 @@
+ #include "ServiceBroker.h"
+ #include "windowing/gbm/WinSystemGbm.h"
+ #include "windowing/gbm/drm/DRMAtomic.h"
++#include "windowing/gbm/drm/DRMPlane.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+ #include "utils/log.h"
+ #include <EGL/egl.h>
++#include <drm_fourcc.h>
+ #include <GLES3/gl3.h>
+ #include <chrono>
+ #include <cstdlib>
+@@ -135,6 +138,15 @@ bool CDVPrivateSource::Initialize(void* display, unsigned width, unsigned height
+         m_display = display;
+         CLog::Log(LOGINFO, "Private source direct scanout initialized: {} cached {}x{} buffers, Vulkan engine",
+                   m_scanout->Buffers(), width, height);
++        // Only SDR and HDR10 videos shown as they are can be drawn by the lean pass. The
++        // engine's pictures go on this plane as an opaque view (DrmOpaqueFbGetFromBo).
++        if (DVBRIDGE::EngineVideo() && m_vulkan->HasOutputImages())
++        {
++          auto* plane = drm->GetGuiPlane() ? drm->GetGuiPlane() : drm->GetVideoPlane();
++          SetOutputImages(window->GetGBMDevice().Get(),
++                          plane ? plane->GetModifiersForFormat(DRM_FORMAT_XRGB8888)
++                                : std::vector<uint64_t>{});
++        }
+         return true;
+       }
+     }
+@@ -147,6 +159,55 @@ bool CDVPrivateSource::Initialize(void* display, unsigned width, unsigned height
+   return false;
+ }
+ 
++void CDVPrivateSource::SetOutputImages(gbm_device* device, const std::vector<uint64_t>& modifiers)
++{
++  gbm_bo* images[CDVPrivateScanout::kMaxBuffers]{};
++  const unsigned count = m_scanout->Buffers();
++  const auto setImages = [&]
++  {
++    for (unsigned slot = 0; slot < count; ++slot)
++      images[slot] = m_scanout->Image(slot);
++    return m_vulkan->SetOutputImages(images, count, CDVPrivateScanout::kMaxBuffers);
++  };
++  // An engine started again after a failure takes the images there are: one may be on screen.
++  if (m_scanout->Image(0))
++  {
++    if (setImages() != 0)
++      CLog::Log(LOGWARNING, "Lean pass: the engine did not take the output images again");
++    return;
++  }
++  // GBM's pick first; if the engine does not draw into it, a layout without a compression plane.
++  std::vector<uint64_t> uncompressed;
++  for (const uint64_t modifier : modifiers)
++    if (modifier != DRM_FORMAT_MOD_INVALID &&
++        gbm_device_get_format_modifier_plane_count(device, GBM_FORMAT_ARGB8888, modifier) == 1)
++      uncompressed.push_back(modifier);
++  uint64_t refused = DRM_FORMAT_MOD_INVALID;
++  int result = -1;
++  const std::vector<uint64_t>* lists[] = {&modifiers, &uncompressed};
++  for (const auto* list : lists)
++  {
++    if (list->empty() || (list == &uncompressed && uncompressed.size() == modifiers.size()) ||
++        !m_scanout->InitializeImages(device, *list))
++      continue;
++    result = setImages();
++    const uint64_t modifier = gbm_bo_get_modifier(images[0]);
++    if (result == 0)
++    {
++      CLog::Log(LOGINFO, "Lean pass: {} output images, modifier {:#x}, {} planes", count, modifier,
++                gbm_bo_get_plane_count(images[0]));
++      return;
++    }
++    refused = modifier;
++    m_scanout->CloseImages();
++    if (result != -2)
++      break;
++  }
++  CLog::Log(LOGWARNING, "Lean pass: no output images (modifier {:#x}: {}); every picture takes "
++            "the full pass", refused, refused == DRM_FORMAT_MOD_INVALID ? "none allocated"
++                                      : result == -2 ? "refused by the engine" : "failed");
++}
++
+ bool CDVPrivateSource::CloseVulkan()
+ {
+   // The engine's imports go before their GBM storage.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h
+index 8ec70540ff..2c0c90987b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateSource.h
+@@ -5,6 +5,7 @@
+ #include <cstdint>
+ #include <deque>
+ #include <memory>
++#include <vector>
+ #include "source_geometry.h"
+ #include "source_input.h"
+ #include "DVPictureView.h"
+@@ -14,6 +15,7 @@ class CVideoBuffer;
+ class CDVPrivateScanout;
+ class CDVPrivateVulkan;
+ struct gbm_bo;
++struct gbm_device;
+ struct AVFrame;
+ struct AVBufferRef;
+ 
+@@ -51,6 +53,8 @@ public:
+ private:
+   bool Initialize(void* display, unsigned width, unsigned height);
+   bool CloseVulkan();
++  // The scanout's images for the engine's lean pass, from the display plane's modifiers.
++  void SetOutputImages(gbm_device* device, const std::vector<uint64_t>& modifiers);
+   void ReleaseInputs();
+   bool RetireVulkan(bool wait, size_t keep = 0);
+   void SettleFlip();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+index 04bcfea044..963a14dc00 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.cpp
+@@ -1025,6 +1025,8 @@ bool CDVPrivateVulkan::Initialize(void* vaDisplay, int drmFd, gbm_device* device
+   m_viewSet = {};
+   m_setDisplayPrimaries = reinterpret_cast<decltype(m_setDisplayPrimaries)>(
+       dlsym(m_library, "dvvk_set_display_primaries"));
++  m_setOutputImage = reinterpret_cast<decltype(m_setOutputImage)>(
++      dlsym(m_library, "dvvk_set_output_image"));
+   m_hdr10Target = Hdr10Target(m_hdr10TargetMode, m_hdr10TargetName);
+   m_scaler = DVVK_SCALER_BILINEAR;
+   m_scalerLarge = ScalerFromEnv("DV_UPSCALER");
+@@ -1081,6 +1083,40 @@ bool CDVPrivateVulkan::Initialize(void* vaDisplay, int drmFd, gbm_device* device
+   return true;
+ }
+ 
++int CDVPrivateVulkan::SetOutputImages(gbm_bo* const* images, unsigned count, unsigned first)
++{
++  if (!m_engine || !m_setOutputImage)
++    return -1;
++  for (unsigned k = 0; k < count; ++k)
++  {
++    const int planes = gbm_bo_get_plane_count(images[k]);
++    if (planes < 1 || planes > 4)
++      return -1;
++    dvvk_dmabuf image{};
++    image.width = gbm_bo_get_width(images[k]);
++    image.height = gbm_bo_get_height(images[k]);
++    image.format = gbm_bo_get_format(images[k]);
++    image.modifier = gbm_bo_get_modifier(images[k]);
++    image.num_planes = static_cast<uint32_t>(planes);
++    std::fill(std::begin(image.fd), std::end(image.fd), -1);
++    bool exported = true;
++    for (int i = 0; i < planes; ++i)
++    {
++      image.fd[i] = gbm_bo_get_fd_for_plane(images[k], i);
++      image.offset[i] = gbm_bo_get_offset(images[k], i);
++      image.stride[i] = gbm_bo_get_stride_for_plane(images[k], i);
++      exported &= image.fd[i] >= 0;
++    }
++    // The engine imports its own duplicate.
++    const int result = exported ? m_setOutputImage(m_engine, first + k, &image) : -1;
++    for (int fd : image.fd)
++      if (fd >= 0) close(fd);
++    if (result != 0)
++      return result;
++  }
++  return 0;
++}
++
+ void CDVPrivateVulkan::ReleaseGui(Gui& gui)
+ {
+   if (gui.framebuffer) glDeleteFramebuffers(1, &gui.framebuffer);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+index ffa9f22d6f..efcd07f992 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVPrivateVulkan.h
+@@ -100,6 +100,11 @@ public:
+              size_t size, int64_t pts, const dv_source_geometry& geometry,
+              const dv_source_input& input, unsigned packet, bool refresh,
+              const DVPrivateOverlay* overlay);
++  /* The library takes output images (dvvk_set_output_image, an optional symbol). */
++  bool HasOutputImages() const { return m_setOutputImage != nullptr; }
++  /* images[k] as engine output slot first + k, for lean frames: 0 all taken, -2 the engine
++   * does not draw into their layout, another negative: failed. */
++  int SetOutputImages(gbm_bo* const* images, unsigned count, unsigned first);
+   /* A frame from these inputs would be the frame last submitted over again:
+    * the same surfaces, plan, metadata bytes and output mode, without an
+    * overlay in it or in the frame before it (the engine marks overlay edges
+@@ -165,6 +170,7 @@ private:
+   decltype(&dvvk_hdr10plus_packet) m_hdr10PlusPacket{nullptr}; // optional (HDR10+ output)
+   decltype(&dvvk_set_scaler) m_setScaler{nullptr};             // optional (the upscaler)
+   decltype(&dvvk_set_view) m_setView{nullptr};                 // optional (crop, brightness)
++  decltype(&dvvk_set_output_image) m_setOutputImage{nullptr};  // optional (the lean pass)
+   // The view asked for, and the one the engine has.
+   DVPictureView m_view, m_viewSet;
+   decltype(&dvvk_set_display_primaries) m_setDisplayPrimaries{nullptr}; // optional (LLDV)
+-- 
+2.53.0
+
