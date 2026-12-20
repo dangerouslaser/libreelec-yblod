@@ -474,21 +474,22 @@ HDR10 video to HDR10 output, either under the shell's GUI layer.
   4:2:0 planes' own bilinear sample where the pack's is the tunnel's 4:2:2,
   so the two agree exactly on an unscaled picture and differ at edges of a
   resized one. An HDR10 video's codes go out as they are, in the tunnel's
-  4:2:2 word (a pixel's luma, its pair's chroma sampled at the even pixel):
-  today's HDR10 output maps them (the same map as HDR10+'s), which moves a
-  chroma sample by a code in about a quarter of a picture and clips
-  Y'CbCr outside R'G'B'. The shell's layer is read pixel by pixel (no
-  damage or colour cache); once a buffer's contents stay a second frame
-  the engine scans it into CB1's 32x32 tile map (`cb1_tiles.comp`; an
-  empty one then counts as no overlay under `DVVK_FRAME_AUTO_OVERLAY`) and
-  the pass reads it only in occupied tiles. HDR10's is blended in 12-bit
-  codes as the pack's prepared overlay (`overlay_source_colour`, the luma
-  by its own pixel, the chroma 1-2-1 about the even one), SDR's as
-  premultiplied sRGB over the display's codes before the dither. Under
-  CB1's contract the pack filters 4:2:0 chroma by Annex B and blends CB1's
-  way; the lean pass does neither. A queue that draws and dynamic rendering are needed (the
-  engine's queue family is the first with compute: on Intel and AMD the
-  graphics one).
+  4:2:2 word (a pixel's luma, its pair's chroma sampled at the even pixel).
+  Today's HDR10 output maps them (the same map as HDR10+'s), on purpose not
+  followed here: unscaled 28yl-p81 keeps Y in 99.8% of samples, Cb in 74% (a
+  code up in a quarter), Cr in 94%, and where it clips Y'CbCr outside R'G'B'
+  moves up to 120 codes (a letterbox edge). The shell's layer is read pixel
+  by pixel (no damage or colour cache); once a buffer's contents stay a
+  second frame the engine scans it into CB1's 32x32 tile map
+  (`cb1_tiles.comp`; an empty one then counts as no overlay under
+  `DVVK_FRAME_AUTO_OVERLAY`) and the pass reads it only in occupied tiles.
+  HDR10's is blended in 12-bit codes as the pack's prepared overlay
+  (`overlay_source_colour`, the luma by its own pixel, the chroma 1-2-1
+  about the even one), SDR's as premultiplied sRGB over the display's codes
+  before the dither. Under CB1's contract the pack filters 4:2:0 chroma by
+  Annex B and blends CB1's way; the lean pass does neither. A queue that
+  draws and dynamic rendering are needed (the engine's queue family is the
+  first with compute: on Intel and AMD the graphics one).
 - *Checks.* `tools/lean-check.sh` on sdr-video-clips.sh's videos (and a
   top-left sited, a full-range and a BT.601 one), and given them on plain
   HDR10 videos (`HDR10`, `HDR10_SD`) and a GUI layer (`OVERLAY`): each
