@@ -344,6 +344,23 @@ pub unsafe extern "C" fn dvvk_set_scaler(e: *mut Engine, method: u32) -> i32 {
     })
 }
 
+/// dvvk_set_view (optional symbol): the crop, brightness and contrast from
+/// the next frame (NULL: none).
+///
+/// # Safety
+/// `e` must be an engine from dvvk_create (or NULL); `view` NULL or a dvvk_view.
+#[no_mangle]
+pub unsafe extern "C" fn dvvk_set_view(e: *mut Engine, view: *const crate::view::DvvkView) -> i32 {
+    let view = view.as_ref();
+    with_engine(e, "set_view", DVVK_INVALID, DVVK_BACKEND, |e| match e.set_view(view) {
+        Ok(()) => 0,
+        Err(err) => {
+            log_error("set_view", err);
+            DVVK_UNSUPPORTED
+        }
+    })
+}
+
 /// dvvk_output_modes (optional symbol): the output modes this library has,
 /// bit 1 << DVVK_OUTPUT_*.
 #[no_mangle]

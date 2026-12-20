@@ -69,6 +69,13 @@ struct PackPush {
     gui_flags: u32,     // the fused overlay: 1 invalidate the cache, 2 the shell rows bottom first
     origin: [u32; 2],   // the dispatch's first workgroup (a part of the canvas, damage.rs)
     chroma_filter: u32, // sited pack: 1 CB1's Annex B 4:2:2 filters
+    // PACK 2: the source's part the placement shows, in crop_steps a pixel
+    // (view.rs; the whole picture in steps of 1 without a crop)
+    crop: [i32; 4],
+    crop_steps: u32,
+    // view.rs: code = black + contrast * (code - black + brightness_step * brightness)
+    contrast: f32,
+    lift: [f32; 3],
 }
 
 #[repr(C)]
@@ -936,7 +943,9 @@ pub struct Engine {
     canvas: [u32; 2],
     /// AMD: the COMPUTE power profile while frames come (power.rs).
     boost: Option<crate::power::Boost>,
-    pub d: Device,
+    pub d: std::sync::Arc<Device>,
+    // the pack variants a frame would need, made off the submitting thread
+    maker: crate::maker::Maker,
     ring: Vec<Ctx>,
     next: usize,
     timeline: vk::Semaphore,
@@ -1063,8 +1072,23 @@ pub struct Engine {
     // has none of it): EASU's pass, its luma plane at the destination's size
     // and the pack variants reading that, by their spec constants.
     scaler: u32,
+    // dvvk_set_view (view.rs): the frames' and the one asked for, which the
+    // first frame whose pack variant is made takes (as dvvk_set_scaler's)
+    view: crate::view::View,
+    view_next: Option<crate::view::View>,
+    scaler_next: Option<u32>,
+    // the player's geometry (dvvk_plan_in x, y, dw, dh, cb1_contract,
+    // el_scaler) and overlay input of the last frame planned, which a frame
+    // keeps while the variant a change needs is made; the plan state before
+    // a frame (its packet ids), to plan the frame again that way
+    planned_in: Option<([u32; 6], u32)>,
+    plan_saved: plan::PlanState,
+    // what prewarm last asked for
+    prewarmed: Option<(u32, u32, u32, u32, u32, u32, bool, u32)>,
     fsr_easu: Option<Pipeline>,
     fsr_luma: Option<DeviceBuffer>,
+    // the pack variants of frames with FSR 1 or a view (VIEW 1), made on
+    // first use
     pack_scaled: HashMap<Vec<(u32, u32)>, Pipeline>,
 }
 
@@ -1084,7 +1108,7 @@ impl Engine {
         let (canvas_w, canvas_h) = (canvas[0], canvas[1]);
         let cb1_grid = cb1_tiles(canvas);
         let options = crate::options::EngineOptions::from_env();
-        let d = Device::new(drm_fd, options)?;
+        let d = std::sync::Arc::new(Device::new(drm_fd, options)?);
         let o = d.options.clone();
         gpu::prepare_begin(o.prepare_progress, pipeline_count(&o));
         let mut construction = crate::construction::Construction::new(&d);
@@ -1486,6 +1510,7 @@ impl Engine {
         // Before the commit: a failure after it would roll nothing back.
         let mut plan_state = plan::PlanState::new().ok_or(Error::Missing("memory for the plan state"))?;
         plan_state.set_canvas(canvas);
+        let plan_saved = plan::PlanState::new().ok_or(Error::Missing("memory for the plan state"))?;
         let hdr10plus_scene = crate::hdr10plus::Scene::new().ok_or(Error::Missing("memory for the HDR10+ scene"))?;
         construction.commit();
         Ok(Engine {
@@ -1582,11 +1607,18 @@ impl Engine {
             map_frames: 0,
             map_fixups: (0, 0),
             scaler: crate::scaler::DVVK_SCALER_BILINEAR,
+            view: crate::view::View::default(),
+            view_next: None,
+            scaler_next: None,
+            planned_in: None,
+            plan_saved,
+            prewarmed: None,
             fsr_easu: None,
             fsr_luma: None,
             pack_scaled: HashMap::new(),
             va: va_display,
             boost: crate::power::Boost::new(drm_fd, o.gpu_boost),
+            maker: crate::maker::Maker::new(d.clone()),
             d,
         })
     }
@@ -2001,10 +2033,15 @@ impl Engine {
     }
 
     fn fused_overlay(&self) -> bool {
+        self.plan.overlay_visible != 0 && self.fused_if_visible()
+    }
+
+    /// Whether the overlay would be fused (the shell's, read by the pack)
+    /// were it visible.
+    fn fused_if_visible(&self) -> bool {
         !self.cb1_overlay()
             && !self.sdr()
             && !self.lldv()
-            && self.plan.overlay_visible != 0
             && self.sources_used
             && self.sources.shell().is_some()
             && self.sources.subs_parts == 0
@@ -2023,7 +2060,21 @@ impl Engine {
         if p.pack != plan::PACK_RESIZED {
             return crate::scaler::DVVK_SCALER_BILINEAR;
         }
-        crate::scaler::effective(self.scaler, [p.source_w, p.source_h], [p.placement[2], p.placement[3]])
+        let shown = self.view.shown([p.source_w, p.source_h]);
+        crate::scaler::effective(self.scaler, shown, [p.placement[2], p.placement[3]])
+    }
+
+    /// Whether this frame's pack shows a view (VIEW 1): a crop, brightness
+    /// or contrast.
+    fn viewed(&self) -> bool {
+        self.view.crop.is_some() || self.view.adjusts()
+    }
+
+    /// dvvk_set_view: from the next frame whose pack variant is made.
+    pub fn set_view(&mut self, view: Option<&crate::view::DvvkView>) -> Result<()> {
+        let view = crate::view::View::new(view).ok_or_else(|| Error::Unsupported("view".into()))?;
+        self.view_next = (view != self.view).then_some(view);
+        Ok(())
     }
 
     /// dvvk_set_scaler: from the next frame.
@@ -2031,7 +2082,7 @@ impl Engine {
         if !crate::scaler::valid(method) {
             return Err(Error::Unsupported(format!("scaler {method}")));
         }
-        self.scaler = method;
+        self.scaler_next = (method != self.scaler).then_some(method);
         Ok(())
     }
 
@@ -2098,14 +2149,18 @@ impl Engine {
 
     /// The frame's mapped pack: its key in pack_map.
     fn frame_map_key(&self) -> (bool, usize, bool, u32) {
-        let variant = select_pack(&self.route(), self.pack_overlay()).1;
-        let sdr = match (self.sdr(), self.sdr_layer()) {
+        self.map_key_for(select_pack(&self.route(), self.pack_overlay()).1, self.sdr_layer())
+    }
+
+    /// The mapped pack `variant`, with the SDR or LLDV output's layer or not.
+    fn map_key_for(&self, variant: PackVariant, layer: bool) -> (bool, usize, bool, u32) {
+        let sdr = match (self.sdr(), layer) {
             (false, _) => 0,
             (true, false) => SDR_PLAIN,
             (true, true) => SDR_LAYER,
         };
         let expert = match self.map.as_ref() {
-            Some(m) if m.lldv() => EXPERT_LLDV | if self.sdr_layer() { SDR_LAYER } else { 0 },
+            Some(m) if m.lldv() => EXPERT_LLDV | if layer { SDR_LAYER } else { 0 },
             Some(m) if m.expert() => EXPERT_HDR10,
             _ => 0,
         };
@@ -2273,8 +2328,8 @@ impl Engine {
     /// (from the pipeline cache when dvvk-prepare or an earlier engine made
     /// it; the cache keeps it for the next engine).
     fn ensure_pack_map(&mut self) -> Result<()> {
-        // (a frame whose luma FSR 1 makes has its own: ensure_scaled)
-        if self.map.is_none() || self.frame_scaler() != crate::scaler::DVVK_SCALER_BILINEAR {
+        // (a frame whose luma FSR 1 makes, or with a view, has its own: ensure_scaled)
+        if self.map.is_none() || self.frame_scaler() != crate::scaler::DVVK_SCALER_BILINEAR || self.viewed() {
             return Ok(());
         }
         let variant = select_pack(&self.route(), self.pack_overlay()).1;
@@ -2305,35 +2360,215 @@ impl Engine {
         Ok(())
     }
 
-    /// The pack constants of a frame whose luma FSR 1 makes: its variant's
-    /// (and the output mode's, as ensure_pack_map makes them) and SCALER.
+    /// The pack constants of a frame whose luma FSR 1 makes or with a view:
+    /// its variant's (and the output mode's, as ensure_pack_map makes them),
+    /// SCALER and VIEW.
     fn scaled_spec(&self, scaler: u32) -> Vec<(u32, u32)> {
-        let variant = select_pack(&self.route(), self.pack_overlay()).1;
+        self.scaled_spec_for(&self.route(), self.pack_overlay(), self.sdr_layer(), scaler, self.viewed())
+    }
+
+    fn scaled_spec_for(&self, route: &PackRoute, overlay: u32, layer: bool, scaler: u32, viewed: bool) -> Vec<(u32, u32)> {
+        let variant = select_pack(route, overlay).1;
         let mut spec = if self.map.is_some() {
-            let key = self.frame_map_key();
+            let key = self.map_key_for(variant, layer);
             pack_map_spec(&self.d.options, variant, key.2, key.3)
         } else {
             pack_spec(&self.d.options, variant)
         };
         spec.push((11, scaler));
+        if viewed {
+            spec.push((12, 1));
+        }
         spec
     }
 
-    /// FSR 1's pass, plane and pack variant for this frame, made on first
-    /// use (dvvk-prepare leaves them out: only a player that selects FSR
-    /// needs them, and the pipeline cache keeps them after their first use).
+    /// The pack variant (and FSR 1's pass and plane) this frame needs that
+    /// isn't made.
+    fn missing(&self) -> Vec<crate::maker::Made> {
+        use crate::maker::Made;
+        let scaler = self.frame_scaler();
+        let fsr = scaler != crate::scaler::DVVK_SCALER_BILINEAR;
+        let mut v = Vec::new();
+        if fsr || self.viewed() {
+            let spec = self.scaled_spec(scaler);
+            if !self.pack_scaled.contains_key(&spec) {
+                v.push(Made::Scaled(spec));
+            }
+            if fsr && self.fsr_easu.is_none() {
+                v.push(Made::Easu);
+            }
+            if fsr && self.fsr_luma.is_none() {
+                v.push(Made::EasuLuma);
+            }
+        } else if self.map.is_some() {
+            let key = self.frame_map_key();
+            if !self.pack_map.contains_key(&key) {
+                v.push(Made::Map(key));
+            }
+        } else if let PackVariant::Regular(i) = select_pack(&self.route(), self.pack_overlay()).1 {
+            if self.pack[i].is_none() {
+                v.push(Made::Pack(i));
+            }
+        }
+        v
+    }
+
+    /// Asks the maker for `made` (the pack variants share slot 0's layout).
+    fn ask(&mut self, made: crate::maker::Made) {
+        use crate::maker::{Job, Made};
+        if !self.maker.askable(&made) {
+            return;
+        }
+        let Some(first) = self.pack[0].as_ref() else { return };
+        let pack_push = std::mem::size_of::<PackPush>() as u32;
+        let (shader, bindings, push_bytes, spec) = match &made {
+            Made::Pack(i) => {
+                let (source, overlay, kind) = ((*i as u32) / (PACK_OVERLAYS * PACK_KINDS), (*i as u32) / PACK_KINDS % PACK_OVERLAYS, *i as u32 % PACK_KINDS);
+                let spec = vec![(0, kind), (1, self.pack_fma.0), (2, overlay), (3, self.pack_fma.1), (4, source), (6, 2)];
+                ("pack", first.bindings.clone(), pack_push, spec)
+            }
+            Made::Map(key) => {
+                let variant = if key.0 { PackVariant::Annexb(key.1) } else { PackVariant::Regular(key.1) };
+                ("pack", first.bindings.clone(), pack_push, pack_map_spec(&self.d.options, variant, key.2, key.3))
+            }
+            Made::Scaled(spec) => ("pack", first.bindings.clone(), pack_push, spec.clone()),
+            Made::Easu => {
+                let storage = vk::DescriptorType::STORAGE_BUFFER;
+                ("fsr1_easu", vec![storage, storage], std::mem::size_of::<crate::scaler::EasuPush>() as u32, Vec::new())
+            }
+            // a resized destination lies within the canvas (yblod's geometry)
+            Made::EasuLuma => ("", Vec::new(), self.canvas[0] * self.canvas[1] * 2, Vec::new()),
+        };
+        self.maker.ask(Job { made, shader, bindings, push_bytes, spec });
+    }
+
+    /// What the maker made, where the frames find it.
+    fn take_made(&mut self) {
+        use crate::maker::{Made, Thing};
+        for (made, thing, ms) in self.maker.done() {
+            eprintln!("dvvk pipelines: {made:?} made in {ms:.1} ms");
+            let p = match thing {
+                Thing::Buffer(b) => {
+                    if self.fsr_luma.is_some() {
+                        b.destroy(&self.d);
+                    } else {
+                        self.fsr_luma = Some(b);
+                    }
+                    continue;
+                }
+                Thing::Pipeline(p) => p,
+            };
+            let slot = match made {
+                Made::Pack(i) => &mut self.pack[i],
+                Made::Map(key) => {
+                    if self.pack_map.contains_key(&key) {
+                        p.destroy(&self.d);
+                    } else {
+                        self.pack_map.insert(key, p);
+                    }
+                    continue;
+                }
+                Made::Scaled(spec) => {
+                    if self.pack_scaled.contains_key(&spec) {
+                        p.destroy(&self.d);
+                    } else {
+                        self.pack_scaled.insert(spec, p);
+                    }
+                    continue;
+                }
+                Made::Easu | Made::EasuLuma => &mut self.fsr_easu,
+            };
+            if slot.is_some() {
+                p.destroy(&self.d);
+            } else {
+                *slot = Some(p);
+            }
+        }
+    }
+
+    /// Asks ahead for the variants frames like this one take when the
+    /// overlay shows or goes, or with a view (a crop: a resized picture,
+    /// outside CB1's contract; brightness or contrast alone).
+    fn prewarm(&mut self) {
+        let route = self.route();
+        let key = (
+            route.route,
+            route.equal,
+            route.el_method,
+            route.pack,
+            route.chroma_filter,
+            self.scaler,
+            self.map.is_some(),
+            self.map.as_ref().map_or(0, |_| self.map_key_for(PackVariant::Regular(0), false).3),
+        );
+        if self.prewarmed == Some(key) || self.pack[0].is_none() {
+            return;
+        }
+        self.prewarmed = Some(key);
+        let enlarged = crate::scaler::effective(self.scaler, [1, 1], [2, 2]);
+        let cropped = PackRoute { pack: plan::PACK_RESIZED, chroma_filter: 0, scaler: enlarged, ..route };
+        let layered = self.sdr() || self.lldv();
+        let visible_overlay = if layered { 0 } else if self.fused_if_visible() { 2 } else { 1 };
+        let mut asks = Vec::new();
+        for (overlay, layer) in [(0, false), (visible_overlay, layered), (3, false)] {
+            // CB1's own overlay: under its contract (not with a crop)
+            let variant = select_pack(&route, overlay).1;
+            if overlay == 3 {
+                if !layered && route.chroma_filter != 0 && self.map.is_some() {
+                    let key = self.map_key_for(variant, false);
+                    if !self.pack_map.contains_key(&key) {
+                        asks.push(crate::maker::Made::Map(key));
+                    }
+                }
+                continue;
+            }
+            if self.map.is_some() {
+                let key = self.map_key_for(variant, layer);
+                if !self.pack_map.contains_key(&key) {
+                    asks.push(crate::maker::Made::Map(key));
+                }
+            } else if let PackVariant::Regular(i) = variant {
+                if self.pack[i].is_none() {
+                    asks.push(crate::maker::Made::Pack(i));
+                }
+            }
+            for (r, scaler) in [(&cropped, enlarged), (&route, self.frame_scaler())] {
+                let spec = self.scaled_spec_for(r, overlay, layer, scaler, true);
+                if !self.pack_scaled.contains_key(&spec) {
+                    asks.push(crate::maker::Made::Scaled(spec));
+                }
+            }
+        }
+        if enlarged != crate::scaler::DVVK_SCALER_BILINEAR {
+            if self.fsr_easu.is_none() {
+                asks.push(crate::maker::Made::Easu);
+            }
+            if self.fsr_luma.is_none() {
+                asks.push(crate::maker::Made::EasuLuma);
+            }
+        }
+        for made in asks {
+            self.ask(made);
+        }
+    }
+
+    /// FSR 1's pass and plane, and the pack variant for a frame with FSR 1
+    /// or a view, made on first use (dvvk-prepare leaves them out: only a
+    /// player that selects them needs them, and the pipeline cache keeps them
+    /// after their first use).
     fn ensure_scaled(&mut self) -> Result<()> {
         let scaler = self.frame_scaler();
-        if scaler == crate::scaler::DVVK_SCALER_BILINEAR {
+        let fsr = scaler != crate::scaler::DVVK_SCALER_BILINEAR;
+        if !fsr && !self.viewed() {
             return Ok(());
         }
         let start = std::time::Instant::now();
-        if self.fsr_easu.is_none() {
+        if fsr && self.fsr_easu.is_none() {
             let storage = vk::DescriptorType::STORAGE_BUFFER;
             let push = std::mem::size_of::<crate::scaler::EasuPush>() as u32;
             self.fsr_easu = Some(Pipeline::new_deferred(&self.d, "fsr1_easu", &[storage, storage], push, &[])?);
         }
-        if self.fsr_luma.is_none() {
+        if fsr && self.fsr_luma.is_none() {
             // a resized destination lies within the canvas (yblod's geometry)
             self.fsr_luma = Some(DeviceBuffer::new(&self.d, u64::from(self.canvas[0] * self.canvas[1]) * 2)?);
         }
@@ -2345,7 +2580,11 @@ impl Engine {
                 Pipeline::new_deferred(&self.d, "pack", &bindings, std::mem::size_of::<PackPush>() as u32, &spec)?;
             self.pack_scaled.insert(spec, pipe);
             self.d.save_pipeline_cache();
-            eprintln!("dvvk FSR 1 pack (scaler {scaler}): creation_ms={:.1}", start.elapsed().as_secs_f64() * 1000.0);
+            eprintln!(
+                "dvvk pack (scaler {scaler}, view {}): creation_ms={:.1}",
+                self.viewed() as u32,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
         }
         Ok(())
     }
@@ -2581,33 +2820,24 @@ impl Engine {
         profile.add([ms(0, 1), ms(1, 2), ms(2, 3), c.plan_ms], c.prepared, fel);
     }
 
-    /// Plans and submits one frame into output `f.output`; returns at once.
-    /// (status, ticket): status 0 and the ticket `poll`/`wait` take, or a
-    /// dv_status (not this engine's frame: show an ordinary picture). The
-    /// output dmabuf carries the frame's fence as an implicit write fence, so
-    /// it can be committed to the compositor right away.
-    pub fn submit(&mut self, f: &FrameIn) -> Result<(i32, u64)> {
-        if self.submission_failed {
-            return Err(Error::Unsupported("recreate engine after failed GPU submission".into()));
-        }
-        let trace_begin = if self.deadline_trace { monotonic_ns() } else { 0 };
-        let ci = self.next;
-        let mut ring_ms = 0.0;
-        if self.ring[ci].ticket > 0 {
-            self.wait_complete(self.ring[ci].ticket)?; // back-pressure: RING frames in flight
-            if self.deadline_trace {
-                ring_ms = (monotonic_ns() - trace_begin) as f64 / 1e6;
-            }
-            self.collect_frame(ci);
-        }
-        self.ring[ci].deadline = self.deadline_trace.then(|| Deadline {
-            begin_ns: trace_begin,
-            ring_ms,
-            pts: f.plan.pts,
-            slot: f.output,
-            ..Deadline::default()
-        });
+    /// Plans frame `f` with these view and scaler, and the overlay input
+    /// `overlay` instead of the frame's own when given: 0, or the dv_status
+    /// submit returns.
+    fn plan_as(
+        &mut self,
+        f: &FrameIn,
+        (view, scaler): (crate::view::View, u32),
+        geometry: Option<[u32; 6]>,
+        overlay: Option<u32>,
+    ) -> Result<i32> {
+        self.view = view;
+        self.scaler = scaler;
         let mut plan_in = f.plan;
+        if let Some(g) = geometry {
+            [plan_in.x, plan_in.y, plan_in.dw, plan_in.dh, plan_in.cb1_contract, plan_in.el_scaler] = g;
+        }
+        let geometry =
+            [plan_in.x, plan_in.y, plan_in.dw, plan_in.dh, plan_in.cb1_contract, plan_in.el_scaler];
         // A picture shown below 3/4 of its size (a preview box): the base layer
         // only (the FEL-off route; its residual can't be seen that small, and its
         // reconstruction is most of a FEL frame's cost).
@@ -2623,20 +2853,25 @@ impl Engine {
         // frames, are rendered yblod's way.
         let resized =
             plan_in.dw != 0 && plan_in.dh != 0 && (plan_in.dw != plan_in.width || plan_in.dh != plan_in.height);
-        if resized || f.desktop {
+        if resized || self.view.crop.is_some() || f.desktop {
             plan_in.cb1_contract = 0;
         }
+        self.plan_state.set_crop(self.view.crop);
         if f.auto_overlay {
             plan_in.overlay =
                 (self.sources.subs_parts > 0 || (self.sources.shell().is_some() && !self.shell_empty)) as u32;
             plan_in.overlay_visible_before = self.prev_overlay as u32;
         }
+        if let Some(o) = overlay {
+            plan_in.overlay = o;
+        }
+        self.planned_in = Some((geometry, plan_in.overlay));
         let plan_start = std::time::Instant::now();
         let desktop = f.desktop.then(|| crate::plan::PlanDesktop::on(self.d.options.desktop_l1));
         let status = self.plan.fill(&plan_in, desktop.as_ref(), &mut self.plan_state, f.metadata);
         self.last_plan_ms = plan_start.elapsed().as_secs_f64() * 1e3;
         if status != 0 {
-            return Ok((status, 0));
+            return Ok(status);
         }
         self.dm_status = self.plan.dm_status;
         // HDR10 output: the frame's mapping (a stream it can't map is refused,
@@ -2648,7 +2883,7 @@ impl Engine {
                 // LLDV: CB1 applies its CM4.0 append and L2 removal to the
                 // player-led map's metadata; not implemented, so refused
                 // (the CM4 mode, bits 0-2, and DVVK_DM_NO_L2: what changes the metadata)
-                Ok(m) if m.lldv() && plan_in.dm_options & (7 | 1 << 12) != 0 => return Ok((-2, 0)),
+                Ok(m) if m.lldv() && plan_in.dm_options & (7 | 1 << 12) != 0 => return Ok(-2),
                 Ok(mut m) => {
                     let black = [self.plan.black[0], self.plan.black[1], self.plan.black[2]];
                     if m.sdr() {
@@ -2667,7 +2902,7 @@ impl Engine {
                     }
                     self.map = Some(m);
                 }
-                Err(status) => return Ok((status, 0)),
+                Err(status) => return Ok(status),
             }
             // SDR output blends one kind of overlay, after the map: the
             // shell's 8-bit sRGB layer at the canvas's size. A frame with
@@ -2678,7 +2913,7 @@ impl Engine {
                     && self.sources.subs_parts == 0
                     && self.sources.shell().is_some_and(|sh| !sh.linear && !sh.scaled))
             {
-                return Ok((-2, 0));
+                return Ok(-2);
             }
             self.map_frames += 1;
             if self.d.options.map_stats && self.map_frames % 120 == 0 {
@@ -2712,9 +2947,85 @@ impl Engine {
                 self.cb1 = Some(coeff);
             }
         }
+        Ok(0)
+    }
+
+    /// Plans and submits one frame into output `f.output`; returns at once.
+    /// (status, ticket): status 0 and the ticket `poll`/`wait` take, or a
+    /// dv_status (not this engine's frame: show an ordinary picture). The
+    /// output dmabuf carries the frame's fence as an implicit write fence, so
+    /// it can be committed to the compositor right away.
+    pub fn submit(&mut self, f: &FrameIn) -> Result<(i32, u64)> {
+        if self.submission_failed {
+            return Err(Error::Unsupported("recreate engine after failed GPU submission".into()));
+        }
+        let trace_begin = if self.deadline_trace { monotonic_ns() } else { 0 };
+        let ci = self.next;
+        let mut ring_ms = 0.0;
+        if self.ring[ci].ticket > 0 {
+            self.wait_complete(self.ring[ci].ticket)?; // back-pressure: RING frames in flight
+            if self.deadline_trace {
+                ring_ms = (monotonic_ns() - trace_begin) as f64 / 1e6;
+            }
+            self.collect_frame(ci);
+        }
+        self.ring[ci].deadline = self.deadline_trace.then(|| Deadline {
+            begin_ns: trace_begin,
+            ring_ms,
+            pts: f.plan.pts,
+            slot: f.output,
+            ..Deadline::default()
+        });
+        // The frame as asked (the view and scaler set since, the player's
+        // geometry and overlay as they are) where its pack variant is made;
+        // else, while the maker makes it, the last frame's view, scaler and
+        // geometry (the player sends a view's destination with it), its
+        // overlay, or both. The first frame, and one with none of these made,
+        // makes its own.
+        self.take_made();
+        let shown = (self.view, self.scaler);
+        let asked = (self.view_next.unwrap_or(self.view), self.scaler_next.unwrap_or(self.scaler));
+        let last = self.planned_in;
+        self.plan_saved.copy_from(&self.plan_state);
+        let status = self.plan_as(f, asked, None, None)?;
+        if status != 0 {
+            return Ok((status, 0));
+        }
+        let missing = self.missing();
+        if let (false, Some((geometry, overlay)), Some(now)) = (missing.is_empty(), last, self.planned_in) {
+            for made in missing {
+                self.ask(made);
+            }
+            let tries = [(shown, geometry, now.1), (asked, now.0, overlay), (shown, geometry, overlay)];
+            let mut taken = false;
+            for (settings, geometry, overlay) in tries {
+                if (settings, geometry, overlay) == (asked, now.0, now.1) {
+                    continue;
+                }
+                self.plan_state.copy_from(&self.plan_saved);
+                if self.plan_as(f, settings, Some(geometry), Some(overlay))? == 0 && self.missing().is_empty() {
+                    taken = true;
+                    break;
+                }
+            }
+            if !taken {
+                self.plan_state.copy_from(&self.plan_saved);
+                let status = self.plan_as(f, asked, None, None)?;
+                if status != 0 {
+                    return Ok((status, 0));
+                }
+            }
+        }
+        if self.view_next == Some(self.view) {
+            self.view_next = None;
+        }
+        if self.scaler_next == Some(self.scaler) {
+            self.scaler_next = None;
+        }
         self.ensure_pack()?;
         self.ensure_pack_map()?;
         self.ensure_scaled()?;
+        self.prewarm();
         if !self.cb1_overlay() {
             self.cb1_tiles_valid = false;
         }
@@ -3224,7 +3535,13 @@ impl Engine {
                 return Err(Error::Missing("the FSR 1 pass"));
             };
             if let Some((origin, groups)) = crate::scaler::easu_region(p.active, p.placement) {
-                let push = crate::scaler::easu_push([p.source_w, p.source_h], [dw, dh], origin);
+                let push = match self.view.crop {
+                    None => crate::scaler::easu_push([p.source_w, p.source_h], [dw, dh], origin),
+                    Some(_) => {
+                        let (crop, steps) = self.view.crop_steps([p.source_w, p.source_h]);
+                        crate::scaler::easu_push_crop([p.source_w, p.source_h], crop, steps, [dw, dh], origin)
+                    }
+                };
                 let binds = [Bind::Buffer(self.planes[0].buffer), Bind::Buffer(luma.buffer)];
                 self.dispatch(cmd, easu, &binds, &push, (groups[0], groups[1]));
                 gpu::compute_barrier(d, cmd);
@@ -3351,11 +3668,11 @@ impl Engine {
             unsafe { d.device.cmd_update_buffer(cmd, self.map_cells.buffer, u64::from(map_list) * 4, bytes) };
             gpu::indirect_barrier(d, cmd);
         }
-        let pack = if scaler != crate::scaler::DVVK_SCALER_BILINEAR {
+        let pack = if scaler != crate::scaler::DVVK_SCALER_BILINEAR || self.viewed() {
             match self.pack_scaled.get(&self.scaled_spec(scaler)) {
                 Some(pack) => pack,
                 // ensure_scaled made it
-                None => return Err(Error::Missing("an FSR 1 pack variant")),
+                None => return Err(Error::Missing("an FSR 1 or view pack variant")),
             }
         } else if mapped {
             match self.pack_map.get(&self.frame_map_key()) {
@@ -3411,6 +3728,7 @@ impl Engine {
                 Bind::Sampled(gamut, self.linear),
             ],
         );
+        let crop = self.view.crop_steps([p.source_w, p.source_h]);
         let push = PackPush {
             active: p.active,
             black: p.black,
@@ -3437,6 +3755,10 @@ impl Engine {
                 | (stats as u32) << 6,
             origin: [0, 0],
             chroma_filter: p.chroma_filter,
+            crop: crop.0,
+            crop_steps: crop.1,
+            contrast: self.view.contrast,
+            lift: p.brightness_step.map(|s| s * self.view.brightness),
         };
         // Output rows a workgroup covers: 4, or 16 with the Annex B chroma tile
         // (damage rectangles rounded out to it; a pixel written twice gets the
@@ -4117,6 +4439,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.maker.stop(&self.d);
         self.d.require_idle();
         let d = &self.d;
         for (_, s) in self.surfaces.drain() {

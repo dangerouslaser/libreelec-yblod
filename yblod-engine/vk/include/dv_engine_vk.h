@@ -392,6 +392,32 @@ int dvvk_output_signal(dvvk_engine *, dvvk_hdr_signal *);
 enum { DVVK_SCALER_BILINEAR = 0, DVVK_SCALER_FSR1_EASU = 1, DVVK_SCALER_FSR1_RCAS = 2 };
 int dvvk_set_scaler(dvvk_engine *, uint32_t method);
 
+/* What of the picture is shown, and how (optional symbol, look it up with
+ * dlsym; no ABI change), from the next frame submitted, in every output
+ * mode:
+ *   crop        the part of the decoded picture that fills the destination
+ *               rectangle: x, y, width, height in the picture's pixels,
+ *               taken in 1/16 pixel steps. Width or height 0: the whole
+ *               picture; a crop beyond the picture is clipped to it. A
+ *               cropped picture is resized as an enlarged or reduced one is
+ *               (the pack's bilinear interpolation or dvvk_set_scaler's
+ *               method, by the crop's size), never with CB1's contract.
+ *   brightness, contrast
+ *               as Kodi's video renderers apply them: the source's R'G'B'
+ *               (its Y'CbCr decoded by the stream's own matrix) becomes
+ *               contrast * (R'G'B' + brightness), before the output mode's
+ *               processing and under the overlay. 0 and 1 change nothing;
+ *               brightness -0.5 to 0.5, contrast 0 to 2.
+ * NULL: the whole picture, unchanged. Returns 0, -2 for a value out of
+ * range or a reserved word not 0 (the view stays as it was), -1 for a NULL
+ * engine. */
+typedef struct {
+    float crop[4];
+    float brightness, contrast;
+    uint32_t reserved[2];         /* 0 */
+} dvvk_view;
+int dvvk_set_view(dvvk_engine *, const dvvk_view *);
+
 /* HDR10+ dynamic metadata of an HDR10+ output frame (YBLOD 0.4.0; optional
  * symbol, look it up with dlsym). CB1's cb1_dv_hdr10plus_metadata (pinned
  * CB1 commit in yblod-engine/src/cb1_dv_hdr10plus.c): the statistics plus the

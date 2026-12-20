@@ -57,6 +57,8 @@ typedef struct {
 
 struct dvvk_plan_state {
     unsigned canvas[2];     /* 0: 3840x2160 (dvvk_plan_state_canvas; kept by a reset) */
+    float crop[4];          /* dvvk_plan_state_crop (kept by a reset) */
+    int cropped;
     packet_state packet;
     uint32_t generation;    /* bumped by every table planning and route change */
     uint32_t route;         /* the route of the last tables */
@@ -465,9 +467,14 @@ dvvk_plan_state *dvvk_plan_state_new(void)
 void dvvk_plan_state_reset(dvvk_plan_state *s)
 {
     const unsigned w = s->canvas[0], h = s->canvas[1];
+    float crop[4];
+    memcpy(crop, s->crop, sizeof(crop));
+    const int cropped = s->cropped;
     memset(s, 0, sizeof(*s));
     s->canvas[0] = w;
     s->canvas[1] = h;
+    memcpy(s->crop, crop, sizeof(crop));
+    s->cropped = cropped;
 }
 
 void dvvk_plan_state_canvas(dvvk_plan_state *s, unsigned width, unsigned height)
@@ -476,9 +483,100 @@ void dvvk_plan_state_canvas(dvvk_plan_state *s, unsigned width, unsigned height)
     s->canvas[1] = height;
 }
 
+void dvvk_plan_state_crop(dvvk_plan_state *s, const float crop[4])
+{
+    s->cropped = crop && crop[2] > 0.0f && crop[3] > 0.0f;
+    for (unsigned i = 0; i < 4; ++i)
+        s->crop[i] = s->cropped ? crop[i] : 0.0f;
+}
+
+/* dv_source_map_active for a cropped picture: the source's active area
+ * through the crop, clipped to the placement. */
+static void map_cropped(const dv_source_geometry *g, unsigned dw, unsigned dh, const float crop[4],
+                        const uint32_t in[4], uint32_t out[4])
+{
+    const double scale[2] = {dw / (double)crop[2], dh / (double)crop[3]};
+    const double lo[2] = {g->x, g->y}, hi[2] = {(double)g->x + dw, (double)g->y + dh};
+    for (unsigned i = 0; i < 4; ++i) {
+        const double v = lo[i & 1] + ((double)in[i] - crop[i & 1]) * scale[i & 1];
+        out[i] = (uint32_t)fmin(fmax(i < 2 ? floor(v) : ceil(v), lo[i & 1]), hi[i & 1]);
+    }
+}
+
+/* dv_source_place_metadata for a cropped picture: L5 is the film's area in
+ * the canvas (map_cropped's); none added for a film that fills it. */
+static int place_cropped(const dv_source_geometry *g, const uint32_t active[4], unsigned char dm[512],
+                         size_t *bytes)
+{
+    if (*bytes < 71 || *bytes > 512)
+        return -1;
+    size_t at = 71, area = 0;
+    for (unsigned i = 0; i < dm[70]; ++i) {
+        if (at > *bytes || *bytes - at < 5)
+            return -1;
+        uint32_t n = (uint32_t)dm[at] << 24 | (uint32_t)dm[at + 1] << 16 | (uint32_t)dm[at + 2] << 8 | dm[at + 3];
+        if (n > *bytes - at - 5)
+            return -1;
+        if (dm[at + 4] == 5) {
+            if (area || n != 8)
+                return -1;
+            area = at + 5;
+        }
+        at += 5 + n;
+    }
+    if (at != *bytes)
+        return -1;
+    const unsigned v[4] = {active[0], g->canvas_width - active[2], active[1], g->canvas_height - active[3]};
+    if (!area) {
+        if (!(v[0] | v[1] | v[2] | v[3]))
+            return 0;
+        if (at > 512 - 13 || dm[70] == 255)
+            return -1;
+        memset(dm + at, 0, 13);
+        dm[at + 3] = 8;
+        dm[at + 4] = 5;
+        area = at + 5;
+        *bytes = at + 13;
+        ++dm[70];
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        dm[area + 2 * i] = (unsigned char)(v[i] >> 8);
+        dm[area + 2 * i + 1] = (unsigned char)v[i];
+    }
+    return 0;
+}
+
+/* The codes that add 1 to each of R', G' and B' as the source's matrix
+ * decodes its codes (dv_source_colour_sample): 4096 * ycc^-1 * (1, 1, 1). */
+static void brightness_step(const dv_source_dm *sd, float out[3])
+{
+    double m[9];
+    for (unsigned i = 0; i < 9; ++i)
+        m[i] = sd->ycc[i] / 8192.0;
+    const double det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) +
+                       m[2] * (m[3] * m[7] - m[4] * m[6]);
+    if (fabs(det) < 1e-9) {
+        out[0] = out[1] = out[2] = 0.0f;
+        return;
+    }
+    for (unsigned c = 0; c < 3; ++c) {
+        double a[9];
+        memcpy(a, m, sizeof(a));
+        a[c] = a[3 + c] = a[6 + c] = 1.0;
+        const double d = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) +
+                         a[2] * (a[3] * a[7] - a[4] * a[6]);
+        out[c] = (float)(4096.0 * d / det);
+    }
+}
+
 void dvvk_plan_state_free(dvvk_plan_state *s)
 {
     free(s);
+}
+
+void dvvk_plan_state_copy(dvvk_plan_state *to, const dvvk_plan_state *from)
+{
+    memcpy(to, from, sizeof(*to));
 }
 
 /* The packet id. CB1's (the contract): advanced only when the payload
@@ -614,7 +712,8 @@ int dvvk_plan_frame_state(const dvvk_plan_in *in, const dvvk_plan_desktop *deskt
     if (!dv_source_geometry_valid(&g) || (in->has_el && (w % 4 || h % 4)))
         return DV_INVALID;
     unsigned dw = dv_source_destination_width(&g), dh = dv_source_destination_height(&g);
-    int resized = dw != w || dh != h;
+    const int cropped = state->cropped;
+    int resized = dw != w || dh != h || cropped;
     dv_frame_settings settings;
     dv_single_frame_settings general;
     memset(&general, 0, sizeof(general));
@@ -684,7 +783,10 @@ int dvvk_plan_frame_state(const dvvk_plan_in *in, const dvvk_plan_desktop *deskt
         return DV_UNSUPPORTED;
     /* under an overlay CB1 places with zero margins (dvbridge_core.c
      * prepare_output): an RPU without L5 then has none */
-    if ((l5 || !in->overlay) && dv_source_place_metadata(&g, dm, &bytes))
+    if (cropped)
+        map_cropped(&g, dw, dh, state->crop, settings.active, o->active);
+    if ((l5 || !in->overlay) &&
+        (cropped ? place_cropped(&g, o->active, dm, &bytes) : dv_source_place_metadata(&g, dm, &bytes)))
         return DV_UNSUPPORTED;
     for (unsigned c = 0; c < 3; ++c)
         if ((settings.source.offset[c] & 65535u) || (settings.source.offset[c] >> 16) > 4095)
@@ -766,10 +868,11 @@ int dvvk_plan_frame_state(const dvvk_plan_in *in, const dvvk_plan_desktop *deskt
     if (contract && o->pack != DVVK_PACK_SITED)
         return DV_UNSUPPORTED;   /* CB1 doesn't call resized Master output exact */
     o->chroma_filter = contract ? 1u : 0u;
-    if (dv_source_map_active(&g, dw, dh, settings.active, o->active))
+    if (!cropped && dv_source_map_active(&g, dw, dh, settings.active, o->active))
         return DV_INVALID;
     for (unsigned c = 0; c < 3; ++c)
         o->black[c] = settings.source.offset[c] >> 16;
+    brightness_step(&settings.source, o->brightness_step);
     o->placement[0] = g.x;
     o->placement[1] = g.y;
     o->placement[2] = dw;

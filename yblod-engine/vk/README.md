@@ -398,12 +398,65 @@ Accuracy and cost:
   `sdr-check.sh`'s `SDR_VIDEO8` and `SDR_VIDEO10` (`sdr-video-clips.sh`
   makes them); docs/intel-dv/OUTPUT-MODES.md.
 
+**The view** (ABI 3 still: a new optional symbol and struct). Kodi's video
+settings beyond the placement: zoom, view modes, pixel ratio and vertical
+shift crop the picture, and brightness and contrast change it.
+- *API.* `dvvk_set_view(engine, &view)` (NULL: none): `crop` x, y, w, h in
+  the picture's pixels (w or h 0: the whole picture; clipped to it), taken
+  in 1/16 pixel steps; `brightness` -0.5..0.5 and `contrast` 0..2, as Kodi's
+  renderers apply them: R'G'B' becomes contrast * (R'G'B' + brightness).
+  From the next frame, in every output mode; -2 for a value out of range.
+  dvvk-bench: `--view X,Y,W,H`, `--brightness`, `--contrast`.
+- *Crop.* The planner (`dvvk_plan_state_crop`) plans a cropped picture as a
+  resized one (so never CB1's contract), with the active area and L5 mapped
+  through the crop. The pack's bilinear positions are its integer ones with
+  the crop in them (`src/view.rs`): without a crop they are the same
+  integers as before, with one they are in 1/(2 x destination x 16) of a
+  pixel. FSR's EASU takes the crop as its viewport (FsrEasuConOffset), and
+  the upscaler's choice compares the crop's size with the destination.
+- *Brightness, contrast.* On the source's samples where the pack makes them
+  (`reconstruct`), before the output mode's map and under the overlay:
+  code = black + contrast * (code - black + brightness * step), the step the
+  codes that add 1 to R', G' and B' through the stream's own Y'CbCr matrix
+  (`plan.c` `brightness_step`, in `dvvk_plan` where 3 reserved words were).
+  So it is Kodi's GLES renderer's arithmetic on the same signal: an SDR
+  video's gamma R'G'B', an HDR10 video's PQ R'G'B'. The letterbox stays black.
+- *Variants.* The view's code is in pack variants of its own (`VIEW` 1),
+  as the FSR ones are (dvvk-prepare leaves them out); a frame without one
+  runs the variants it ran before. No pack variant is made on the thread
+  that submits frames once one has been shown (src/maker.rs): a thread of
+  its own at the lowest priority makes them, and until it has, frames keep
+  the view and upscaler shown so far with the destination and CB1 contract
+  the player sent with them (a change lands a few frames late) and the
+  overlay as the last frame had it (an overlay that comes or goes, a few
+  frames late). It also makes ahead what frames like the current one
+  take with a view or with the overlay shown or gone. On an AMD iGPU a
+  variant takes 0.35 to 0.5 s to compile the first time, about 40 ms from
+  the pipeline cache, which it writes back. The first frame after
+  dvvk_create, and one with nothing made to fall back on (a route not seen
+  before), still make what they need themselves. `tools/change-check.sh
+  28yl-p81.mkv` (an empty pipeline cache, 24 pictures a second): no submit
+  over 8 ms after a view, brightness and contrast, FSR 1, or Kodi's zoom
+  (a crop with its destination and the toast, after CB1's contract) set at
+  picture 2 or 30; the last picture as with it from the start, and the one
+  at the change either the one without it or the one with it.
+- *Checks.* Without a view every code path is the one before it (golden,
+  the strict SDR hashes and the HDR10 dumps are unchanged). `tools/view-check.sh
+  28yl-p81.mkv` with `dvvk-view-compare`: a neutral view gives the bytes of
+  none; five crops (enlarged, reduced, fractional, the whole picture in a
+  box, a shift) match a CPU sample of the unscaled picture, all but 16 of
+  21 million codes exactly and none more than one off; contrast matches its
+  formula exactly, brightness lifts every sample alike (0.1: 350 codes of
+  12-bit limited range, 0.2: 701), both together exactly.
+
 Test tools (`tools/`, not in the image): `dvvk-bench` (the engine alone,
 headless; `--flip` for Kodi's GUI framebuffer, `--el-scaler`, `--output hdr10|hdr10plus|sdr`, `--hdr10-source`,
 `--canvas W,H`, `--source hdr10|hlg|sdr`; SDR's `--white`, `--black`, `--gamma22`,
 `--gamma G`, `--exact-black NITS`, `--bt2020`, `--limited`; `--scaler`) with `golden.sh` and
 `golden.sha256` (the byte-for-byte oracle; runs in the image's root, busybox
 included), `scaler-check.sh` with `dvvk-scaler-compare` and `scaler.sha256`,
+`view-check.sh` with `dvvk-view-compare`,
+`change-check.sh` (`--view-from`, `--view-dest`, `--overlay-from`),
 `dvvk-routes`, `dvvk-fence`, `vkprobe`, `dvvk-prepare`, and the
 `dvvk-interop` binary in the crate. `cargo test` covers plan.c's packets, CB1's
 order and ids, CM4, pack selection, damage and the ABI layouts (CPU only).

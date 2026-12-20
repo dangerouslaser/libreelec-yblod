@@ -102,7 +102,9 @@ typedef struct {
                                          * single_table, luma_table) may differ from the
                                          * previous frame's; equal: the same bytes */
     uint32_t dm_status;                 /* DVVK_CM4_STATUS_* | L2 blocks removed << 8 */
-    uint32_t reserved[4];
+    float brightness_step[3];           /* the codes that add 1 to each of the source's
+                                         * R'G'B' (dvvk_view's brightness) */
+    uint32_t reserved;
     float gui_coeff[32];                /* overlay colour, as prepare_overlay() builds it */
     uint16_t mapping[1024];             /* luma mapping (Q16) */
     uint16_t chroma_mapping[2][1024];   /* polynomial chroma (Q16) */
@@ -129,9 +131,15 @@ typedef struct dvvk_plan_state dvvk_plan_state;
 dvvk_plan_state *dvvk_plan_state_new(void);
 void dvvk_plan_state_reset(dvvk_plan_state *state);
 void dvvk_plan_state_free(dvvk_plan_state *state);
+/* `to` becomes `from` as it is (the engine plans a frame again from it). */
+void dvvk_plan_state_copy(dvvk_plan_state *to, const dvvk_plan_state *from);
 /* The canvas dvvk_plan_in's destination is placed in (a new state's is
  * 3840x2160; a reset keeps it): the engine's, dvvk_create_canvas. */
 void dvvk_plan_state_canvas(dvvk_plan_state *state, unsigned width, unsigned height);
+/* dvvk_view's crop (NULL or a width or height of 0: none; a reset keeps it):
+ * the part of the picture the destination shows. A cropped picture is
+ * planned as a resized one, its active area mapped through the crop. */
+void dvvk_plan_state_crop(dvvk_plan_state *state, const float crop[4]);
 
 /* 0 OK; else a dv_status (-1 invalid, -2 unsupported: ordinary picture, ...).
  * dvvk_plan_frame and _ex keep one state per process (tests); the engine

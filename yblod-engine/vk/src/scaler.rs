@@ -55,6 +55,18 @@ pub fn easu_push(source: [u32; 2], dest: [u32; 2], origin: [u32; 2]) -> EasuPush
     EasuPush { source, dest, scale: [x.0, y.0], offset: [x.1, y.1], origin }
 }
 
+/// easu_push with the viewport a crop of the source (view.rs crop_steps:
+/// x, y, w, h in `steps` a pixel), FsrEasuConOffset's: the crop's corner
+/// added to the offset.
+pub fn easu_push_crop(source: [u32; 2], crop: [i32; 4], steps: u32, dest: [u32; 2], origin: [u32; 2]) -> EasuPush {
+    let axis = |at: i32, s: i32, d: u32| {
+        let (at, s, rcp) = (at as f32 / steps as f32, s as f32 / steps as f32, 1.0f32 / d as f32);
+        (s * rcp, 0.5f32 * s * rcp - 0.5f32 + at)
+    };
+    let (x, y) = (axis(crop[0], crop[2], dest[0]), axis(crop[1], crop[3], dest[1]));
+    EasuPush { source, dest, scale: [x.0, y.0], offset: [x.1, y.1], origin }
+}
+
 /// Where fsr1_easu.comp runs, in the destination's pixels: the film's part
 /// of the destination rectangle (`active` and `placement` in the canvas, as
 /// the plan has them) and RCAS's one pixel beyond it, rounded out to the
@@ -126,6 +138,9 @@ mod tests {
         assert_eq!(p.scale[0], 1280f32 * (1.0 / 3836f32));
         assert_eq!(p.offset[1], 0.5 * 720f32 * (1.0 / 2156f32) - 0.5);
         assert_eq!(std::mem::size_of::<EasuPush>(), 40);
+        // the whole picture as a crop: the same numbers
+        let whole = crate::view::View::default().crop_steps([1280, 720]);
+        assert_eq!(easu_push_crop([1280, 720], whole.0, whole.1, [3836, 2156], [16, 32]), p);
     }
 
     #[test]
