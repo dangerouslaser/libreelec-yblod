@@ -1,24 +1,32 @@
 #!/bin/sh
 # The lean pass's checks (DVVK_FRAME_LEAN, shaders/lean.frag), headless on a
-# box with the GPU, on SDR videos (sdr-video-clips.sh makes the first two):
+# box with the GPU, on SDR videos (sdr-video-clips.sh makes the first two)
+# and, given HDR10 (plain HDR10 videos, 10-bit, limited range), on those:
 #
+#   [HDR10=CLIP HDR10_SD=CLIP] [OVERLAY=FILE] \
 #   lean-check.sh SDR8 SDR10 [SDR8_TOPLEFT [SDR8_FULL [SDR8_BT601_720]]]
 #
 # For each case dvvk-bench draws pictures by the lean pass into output images
 # (a modifier the primary plane takes, without compression: they are read
-# back through gbm_bo_map) and dvvk-map-test
-# --lean computes the same pictures on the CPU from their decoded planes, in
-# double precision: no sample may differ by more than one code. The canvas
-# enlarges, keeps and reduces the picture, and puts it in a box; dithered,
-# rounded, limited range. A linear output image must give the same bytes.
-# Each case's picture is also drawn by today's SDR video pass, and how far
-# the two are apart is printed (not checked: they sample chroma differently).
+# back through gbm_bo_map) and dvvk-map-test --lean computes the same
+# pictures on the CPU from their decoded planes, in double precision: no
+# sample may differ by more than one code (SDR: an 8-bit one; HDR10: a
+# 12-bit one). SDR: the canvas enlarges, keeps and reduces the picture, and
+# puts it in a box; dithered, rounded, limited range. HDR10 (--hdr10-source,
+# --source hdr10): a 3840x2160 canvas, HDR10 3840x2160 (any siting) kept and
+# put in a box, HDR10_SD 1920x1080 enlarged. With OVERLAY (dvvk-bench's
+# --overlay file, 3840x2160, e.g. golden.sh's) a case of each kind again
+# with it as the shell's layer. A linear output image must give the same
+# bytes. Each case's picture is also drawn by today's pass, and how far the
+# two are apart is printed (not checked: SDR samples chroma otherwise,
+# HDR10 maps the codes).
 #
-# BENCH, MAPTEST, COMPARE: dvvk-bench, dvvk-map-test, dvvk-sdr-compare
-# (default: next to this script, else PATH). WORK: scratch directory
-# (default /tmp/dvvk-lean; about 130 MB a 4K picture while it is checked).
-# MODIFIER: the output images' modifier in hex (dvvk-bench --lean-modifier;
-# 0 where the driver's GBM cannot map a tiled buffer back).
+# BENCH, MAPTEST, COMPARE, COMPARE10: dvvk-bench, dvvk-map-test,
+# dvvk-sdr-compare, dvvk-hdr10-compare (default: next to this script, else
+# PATH). WORK: scratch directory (default /tmp/dvvk-lean; about 130 MB a 4K
+# picture while it is checked: where /tmp is memory, give a directory on
+# disk). MODIFIER: the output images' modifier in hex (dvvk-bench
+# --lean-modifier; 0 where the driver's GBM cannot map a tiled buffer back).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 V8=${1:?usage: lean-check.sh SDR8 SDR10 [SDR8_TOPLEFT [SDR8_FULL [SDR8_BT601_720]]]}
@@ -30,6 +38,10 @@ tool() { if [ -x "$HERE/$1" ]; then echo "$HERE/$1"; else echo "$1"; fi; }
 BENCH=${BENCH:-$(tool dvvk-bench)}
 MAPTEST=${MAPTEST:-$(tool dvvk-map-test)}
 COMPARE=${COMPARE:-$(tool dvvk-sdr-compare)}
+COMPARE10=${COMPARE10:-$(tool dvvk-hdr10-compare)}
+HDR10=${HDR10:-}
+HDR10_SD=${HDR10_SD:-}
+OVERLAY=${OVERLAY:-}
 WORK=${WORK:-/tmp/dvvk-lean}
 LM=
 [ -z "${MODIFIER:-}" ] || LM="--lean-modifier $MODIFIER"
@@ -39,12 +51,26 @@ bad=0
 worst=0
 fail() { echo "FAIL $*" >&2; bad=1; }
 
-# name clip canvas dest "sdr options": the lean pictures against the CPU's
+# the largest difference and the smallest share of equal samples of a
+# comparison's output (SDR's or HDR10's lines)
+largest() { sed -n 's/.*max \([0-9]*\)[.0-9]* at.*/\1/p' | sort -n | tail -1; }
+equal() { sed -n 's/.*equal \([0-9.]*\)%.*/\1/p' | sort -n | head -1; }
+
+# name clip canvas dest "options" [gui]: the lean pictures against the
+# CPU's; a name hdr10-*: HDR10's. gui: the overlay over it (no --dest for
+# dvvk-bench then, which would cut the picture's hole into it: dest must be
+# where dvvk-bench fits the picture)
 case_() {
-  name=$1 clip=$2 canvas=$3 dest=$4 opts=$5
+  name=$1 clip=$2 canvas=$3 dest=$4 opts=$5 gui=${6:-}
   cw=${canvas%,*} ch=${canvas#*,}
+  case $name in
+    hdr10*) out="--output hdr10 --hdr10-source --source hdr10" cmp=$COMPARE10 cmpopts="--ref-format carrier" ;;
+    *) out="--output sdr --source sdr" cmp=$COMPARE cmpopts="--size $canvas --rows 0,$ch" ;;
+  esac
+  where="--dest $dest" ov= mov=
+  [ -z "$gui" ] || where= ov="--overlay $OVERLAY --mode static" mov="--overlay $OVERLAY"
   # shellcheck disable=SC2086
-  "$BENCH" --frames 12 --rate 0 --canvas "$canvas" --dest "$dest" --output sdr --source sdr $opts --lean $LM \
+  "$BENCH" --frames 12 --rate 0 --canvas "$canvas" $where $out $opts $ov --lean $LM \
     --dump "$WORK/$name.gpu" --dump-at $AT --planes "$WORK/$name.planes" --metadata "$WORK/$name.md" \
     --metadata-frames 12 "$clip" > "$WORK/$name.log" 2>&1 \
     || { fail "$name: the lean run exited $?"; cat "$WORK/$name.log" >&2; return 0; }
@@ -57,28 +83,30 @@ case_() {
     [ "$5" = 1 ] && bits=8
     tl=
     [ "$6" = 1 ] && tl=--top-left
+    mout="--output sdr --sdr-video"
+    case $name in hdr10*) mout="--output hdr10" ;; esac
     # shellcheck disable=SC2086
-    "$MAPTEST" --output sdr --sdr-video $opts --size "$canvas" --samples 1 --lean "$WORK/$name.planes.$f" \
+    "$MAPTEST" $mout $opts $mov --size "$canvas" --samples 1 --lean "$WORK/$name.planes.$f" \
       --picture "$2,$3,$bits" --dest "$dest" $tl --out "$WORK/$name.cpu.$f" "$WORK/$name.md.$f.bin" \
       > "$WORK/$name.cpu.$f.log" 2>&1 || { fail "$name.$f: dvvk-map-test exited $?"; continue; }
-    r=$("$COMPARE" --size "$canvas" --rows "0,$ch" --ref "$WORK/$name.cpu.$f" "$WORK/$name.gpu.$f") \
-      || { fail "$name.$f: dvvk-sdr-compare exited $?"; continue; }
-    m=$(echo "$r" | sed -n 's/.*max \([0-9]*\) at.*/\1/p' | sort -n | tail -1)
-    eq=$(echo "$r" | sed -n 's/.*equal \([0-9.]*\)%.*/\1/p' | sort -n | head -1)
-    echo "$name.$f: ${2}x$3 $bits-bit in ${cw}x$ch at $dest: max $m code(s) from the CPU, at least $eq% of a channel's samples equal"
+    # shellcheck disable=SC2086
+    r=$("$cmp" $cmpopts --ref "$WORK/$name.cpu.$f" "$WORK/$name.gpu.$f") \
+      || { fail "$name.$f: $(basename "$cmp") exited $?"; continue; }
+    m=$(echo "$r" | largest)
+    eq=$(echo "$r" | equal)
+    echo "$name.$f: ${2}x$3 $bits-bit in ${cw}x$ch at $dest${gui:+ under the overlay}: max $m code(s) from the CPU, at least $eq% of a channel's samples equal"
     [ "$m" -le 1 ] || { fail "$name.$f: more than one code from the CPU"; echo "$r" >&2; }
     [ "$m" -le "$worst" ] || worst=$m
   done
   # today's pass on the same pictures, for comparison
   # shellcheck disable=SC2086
-  "$BENCH" --frames 12 --rate 0 --canvas "$canvas" --dest "$dest" --output sdr --source sdr $opts \
+  "$BENCH" --frames 12 --rate 0 --canvas "$canvas" $where $out $opts $ov \
     --dump "$WORK/$name.old" --dump-at $AT "$clip" > "$WORK/$name.old.log" 2>&1 \
     || { fail "$name: today's pass exited $?"; return 0; }
   for f in $(echo "$AT" | tr , ' '); do
-    r=$("$COMPARE" --size "$canvas" --rows "0,$ch" --ref "$WORK/$name.old.$f" "$WORK/$name.gpu.$f") || continue
-    m=$(echo "$r" | sed -n 's/.*max \([0-9]*\) at.*/\1/p' | sort -n | tail -1)
-    eq=$(echo "$r" | sed -n 's/.*equal \([0-9.]*\)%.*/\1/p' | sort -n | head -1)
-    echo "  $name.$f against today's pass: max $m code(s), at least $eq% equal"
+    # shellcheck disable=SC2086
+    r=$("$cmp" $cmpopts --ref "$WORK/$name.old.$f" "$WORK/$name.gpu.$f") || continue
+    echo "  $name.$f against today's pass: max $(echo "$r" | largest) code(s), at least $(echo "$r" | equal)% equal"
   done
   rm -f "$WORK/$name".*.[0-9]*
 }
@@ -94,6 +122,16 @@ case_ sdr10-letterbox "$V10" 3840,2160 0,280,3840,1600 ""
 [ -z "$TL" ] || case_ sdr8-topleft "$TL" 3840,2160 0,0,3840,2160 ""
 [ -z "$FULL" ] || case_ sdr8-full "$FULL" 3840,2160 0,0,3840,2160 ""
 [ -z "$SD" ] || case_ sdr8-601 "$SD" 3840,2160 480,0,2880,2160 ""
+[ -z "$OVERLAY" ] || case_ sdr8-4k-gui "$V8" 3840,2160 0,0,3840,2160 "" gui
+if [ -n "$HDR10" ]; then
+  case_ hdr10-4k "$HDR10" 3840,2160 0,0,3840,2160 ""
+  case_ hdr10-box "$HDR10" 3840,2160 960,540,1920,1080 ""
+  [ -z "$OVERLAY" ] || case_ hdr10-4k-gui "$HDR10" 3840,2160 0,0,3840,2160 "" gui
+fi
+if [ -n "$HDR10_SD" ]; then
+  case_ hdr10-sd "$HDR10_SD" 3840,2160 0,0,3840,2160 ""
+  [ -z "$OVERLAY" ] || case_ hdr10-sd-gui "$HDR10_SD" 3840,2160 0,0,3840,2160 "" gui
+fi
 
 # the same bytes in a linear output image
 for m in tiled linear; do

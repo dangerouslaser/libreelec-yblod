@@ -42,10 +42,13 @@ typedef struct {
 #define DVVK_FRAME_DESKTOP 2u
 /* The lean pass: the frame drawn by one fragment pass into an output image
  * (dvvk_set_output_image), when the pass takes it: an SDR video
- * (DVVK_SDR_VIDEO) to SDR output, a single layer, no overlay, no view (crop,
- * brightness, contrast), a resized picture resized bilinearly. -2 otherwise:
- * render it without the flag into an output buffer. A frame without the
- * flag into an output image: -2. */
+ * (DVVK_SDR_VIDEO) to SDR output, or a plain HDR10 video (an identity
+ * composer: dvvk_hdr10_to_dovi's metadata) to HDR10 output with
+ * DVVK_HDR10_SOURCE; a single layer, no overlay but the shell's 8-bit layer
+ * at the canvas's size (dvvk_set_overlay), no view (crop, brightness,
+ * contrast), a resized picture resized bilinearly. -2 otherwise: render it
+ * without the flag into an output buffer. A frame without the flag into an
+ * output image: -2. */
 #define DVVK_FRAME_LEAN 4u
 
 typedef struct {

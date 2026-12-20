@@ -68,6 +68,9 @@ struct LeanPush {
     scale: [f32; 2],
     code_scale: f32,
     top_left: u32,
+    black: [u32; 4],
+    hdr10: u32,
+    gui: u32,
 }
 
 #[repr(C)]
@@ -994,6 +997,8 @@ pub struct Engine {
     cb1_tiles: DeviceBuffer, // occupied count (16 bytes), then a word per tile
     cb1_tiles_pipe: Pipeline,
     cb1_tiles_valid: bool, // every tile is of the shell scanned last
+    tiles_generation: Option<u64>, // the shell generation cb1_tiles were scanned for
+    lean_generation: Option<u64>,  // the shell generation the last lean frame read
     // What of the shell changed since the last scan (pixel x0, y0, x1, y1;
     // None: everything), and the damage the next set_shell came with.
     cb1_dirty: Option<Vec<[u32; 4]>>,
@@ -1564,6 +1569,8 @@ impl Engine {
             cb1_tiles,
             cb1_tiles_pipe,
             cb1_tiles_valid: false,
+            tiles_generation: None,
+            lean_generation: None,
             cb1_dirty: None,
             shell_damage: None,
             shell_generation: 0,
@@ -3203,28 +3210,7 @@ impl Engine {
         let compose = self.sources_used && self.sources.dirty && self.plan.overlay_visible != 0 && !layer;
         let fused = self.fused_overlay();
         if compose || fused || layer || self.cb1_overlay() {
-            if let Some(sh) = self.sources.shell() {
-                // Export failure cannot authorize reading an unknown producer.
-                let sync_file = crate::interop::sync::export_sync_file(sh.fd, crate::interop::sync::DMA_BUF_SYNC_READ)?;
-                {
-                    if crate::interop::sync::signalled(sync_file) {
-                        unsafe { libc::close(sync_file) };
-                    } else {
-                        let sem = self.ring[ci].decode[2];
-                        if !crate::fault::hit("producer-timeout")
-                            && crate::interop::sync::semaphore_from_sync_file(&self.d, sem, sync_file).is_ok()
-                        {
-                            waits.push(sem);
-                        } else {
-                            let ready = crate::interop::sync::wait_sync_file(sync_file, 1000);
-                            unsafe { libc::close(sync_file) };
-                            #[cfg(feature = "test-faults")]
-                            eprintln!("dvvk test fallback: ready={}", ready.is_ok());
-                            ready?;
-                        }
-                    }
-                }
-            }
+            self.shell_wait(ci, &mut waits)?;
         }
         if let Some(t) = self.ring[ci].deadline.as_mut() {
             t.prepare_ms = (monotonic_ns() - t.begin_ns) as f64 / 1e6 - t.ring_ms;
@@ -3295,8 +3281,10 @@ impl Engine {
 
     /// A lean frame (DVVK_FRAME_LEAN) into context `ci`: planned as any,
     /// then drawn by the lean pass (lean.frag) into its output image when the
-    /// pass takes it: an SDR video to SDR output, a single layer, no overlay
-    /// and no view, the picture resized bilinearly if at all. -2 otherwise
+    /// pass takes it: an SDR video to SDR output, or an HDR10 video (an
+    /// identity composer) to HDR10 output with the source's signal; a single
+    /// layer, no view, the picture resized bilinearly if at all, and no
+    /// overlay but the shell's 8-bit layer at the canvas's size. -2 otherwise
     /// (the caller renders it the usual way, into an output buffer).
     fn submit_lean(&mut self, f: &FrameIn, ci: usize) -> Result<(i32, u64)> {
         let shown = (self.view, self.scaler);
@@ -3304,9 +3292,12 @@ impl Engine {
         self.plan_saved.copy_from(&self.plan_state);
         let status = self.plan_as(f, asked, None, None)?;
         let taken = status == 0
-            && self.map.as_ref().is_some_and(|m| m.sdr_video())
-            && self.plan.route != plan::ROUTE_DUAL
-            && self.plan.overlay_visible == 0
+            && (self.map.as_ref().is_some_and(|m| m.sdr_video()) && self.plan.route != plan::ROUTE_DUAL
+                || self.lean_hdr10())
+            && (self.plan.overlay_visible == 0
+                || self.sources_used
+                    && self.sources.subs_parts == 0
+                    && self.sources.shell().is_some_and(|sh| !sh.linear && !sh.scaled))
             && !self.viewed()
             && self.frame_scaler() == crate::scaler::DVVK_SCALER_BILINEAR;
         if !taken {
@@ -3327,7 +3318,7 @@ impl Engine {
                 &self.d,
                 "lean.vert",
                 "lean.frag",
-                &[sampled, sampled, storage, storage],
+                &[sampled, sampled, storage, storage, sampled, storage, storage],
                 std::mem::size_of::<LeanPush>() as u32,
                 vk::Format::B8G8R8A8_UNORM,
             )?);
@@ -3342,9 +3333,16 @@ impl Engine {
         if let Some(s) = self.decode_wait(ci, 0, f.bl_surface)? {
             waits.push(s);
         }
+        let decode_waits = waits.len();
+        let gui = self.plan.overlay_visible != 0;
+        if gui {
+            self.shell_wait(ci, &mut waits)?;
+        }
         if let Some(t) = self.ring[ci].deadline.as_mut() {
             t.prepare_ms = (monotonic_ns() - t.begin_ns) as f64 / 1e6 - t.ring_ms;
-            t.decode_waits = waits.len();
+            t.decode_waits = decode_waits;
+            t.overlay_waits = waits.len() - decode_waits;
+            t.overlay = gui;
         }
         let result = self.record_lean(f, ci, waits.as_slice());
         let ticket = match result {
@@ -3360,14 +3358,58 @@ impl Engine {
         self.ring[ci].ticket = ticket;
         self.ring[ci].plan_ms = self.last_plan_ms;
         self.next = (ci + 1) % RING;
-        self.prev_overlay = false;
+        if gui {
+            self.sources.used(ticket);
+        }
+        self.prev_overlay = gui;
         Ok((0, ticket))
+    }
+
+    /// The lean pass's HDR10: HDR10 output with the source's signal of a
+    /// stream whose composer is the identity (a plain HDR10 video with
+    /// dvvk_hdr10_to_dovi's metadata), so that its codes are the output's.
+    fn lean_hdr10(&self) -> bool {
+        self.map_mode.mode == crate::map::DVVK_OUTPUT_HDR10
+            && self.map_mode.flags == crate::map::HDR10_SOURCE
+            && self.plan.route == plan::ROUTE_SINGLE
+            && self.plan.single_table.iter().all(|t| t.iter().enumerate().all(|(i, &c)| c as usize == 4 * i))
+    }
+
+    /// Waits of frame `ci` for the shell's OSD buffer: Qt's rendering into it
+    /// may still be running.
+    fn shell_wait(&mut self, ci: usize, waits: &mut Waits) -> Result<()> {
+        let Some(sh) = self.sources.shell() else { return Ok(()) };
+        // Export failure cannot authorize reading an unknown producer.
+        let sync_file = crate::interop::sync::export_sync_file(sh.fd, crate::interop::sync::DMA_BUF_SYNC_READ)?;
+        if crate::interop::sync::signalled(sync_file) {
+            unsafe { libc::close(sync_file) };
+        } else {
+            let sem = self.ring[ci].decode[2];
+            if !crate::fault::hit("producer-timeout")
+                && crate::interop::sync::semaphore_from_sync_file(&self.d, sem, sync_file).is_ok()
+            {
+                waits.push(sem);
+            } else {
+                let ready = crate::interop::sync::wait_sync_file(sync_file, 1000);
+                unsafe { libc::close(sync_file) };
+                #[cfg(feature = "test-faults")]
+                eprintln!("dvvk test fallback: ready={}", ready.is_ok());
+                ready?;
+            }
+        }
+        Ok(())
     }
 
     fn record_lean(&mut self, f: &FrameIn, ci: usize, waits: &[vk::Semaphore]) -> Result<u64> {
         let p = &*self.plan;
         let map = self.map.as_ref().ok_or(Error::Missing("the map"))?;
-        let tables = self.map_tables.as_ref().ok_or(Error::Missing("the map's tables"))?.buffer;
+        let hdr10 = !map.sdr();
+        let tables = match (&self.map_tables, hdr10) {
+            (Some(t), _) => t.buffer,
+            (None, true) => self.ring[ci].map_params.buffer, // unread: a valid buffer to bind
+            (None, false) => return Err(Error::Missing("the map's tables")),
+        };
+        let shell = self.sources.shell().filter(|_| p.overlay_visible != 0).map(|sh| (sh.image.image, sh.image.view, sh.fd));
         let out = self.output_images[f.output as usize].as_ref().ok_or(Error::Missing("output image"))?;
         let (out_image, out_view, out_fd) = (out.image.image, out.image.view, out.fd);
         let bl = &self.surfaces[&f.bl_surface];
@@ -3381,6 +3423,15 @@ impl Engine {
         ctx.verified = false;
         ctx.prepared = false;
         ctx.fel_stamped = false;
+        if shell.is_some() && hdr10 {
+            let coeff = bytes_of(&p.gui_coeff);
+            ctx.gui_coeff.bytes_mut()[..coeff.len()].copy_from_slice(coeff);
+        }
+        // The layer's tiles: scanned once the shell's contents stay a second
+        // frame (an OSD that changes every frame is read whole instead).
+        let scanned = self.cb1_tiles_valid && self.tiles_generation == Some(self.shell_generation);
+        let stays = self.lean_generation == Some(self.shell_generation);
+        self.lean_generation = shell.map(|_| self.shell_generation);
         let push = LeanPush {
             placement: p.placement,
             area: p.active,
@@ -3388,11 +3439,15 @@ impl Engine {
             // P010 holds a 10-bit code << 6 in 16 bits; the map takes 12-bit codes
             code_scale: if bl.ten_bit { 65535.0 / 16.0 } else { 255.0 * 16.0 },
             top_left: p.top_left,
+            black: p.black,
+            hdr10: hdr10 as u32,
+            gui: shell.is_some() as u32 | (self.sources.shell_flip as u32) << 1 | ((scanned || stays) as u32) << 2,
         };
         let d = &self.d;
         let cmd = ctx.cmd;
         let query = ctx.query;
         let map_params = ctx.map_params.buffer;
+        let gui_coeff = ctx.gui_coeff.buffer;
         let pipe = self.lean.as_ref().unwrap();
         unsafe {
             d.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
@@ -3438,7 +3493,20 @@ impl Engine {
             .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .image(out_image)
             .subresource_range(range);
-        let before = [planes[0], planes[1], target];
+        // the shell's layer (its writer's queue: any), for the scan too
+        let layer = shell.map(|(image, _, _)| {
+            vk::ImageMemoryBarrier2::default()
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .dst_queue_family_index(d.queue_family)
+                .image(image)
+                .subresource_range(range)
+        });
+        let before = [planes[0], planes[1], target, layer.unwrap_or_default()];
+        let before = &before[..if layer.is_some() { 4 } else { 3 }];
         let [canvas_w, canvas_h] = self.canvas;
         let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: canvas_w, height: canvas_h } };
         let attachments = [vk::RenderingAttachmentInfo::default()
@@ -3464,8 +3532,26 @@ impl Engine {
             .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
             .image(out_image)
             .subresource_range(range)];
+        unsafe { d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(before)) };
+        let scan = shell.is_some() && !scanned && stays;
+        if scan {
+            let dirty = match (self.cb1_tiles_valid, self.cb1_dirty.take()) {
+                (true, Some(rects)) => rects,
+                _ => vec![[0, 0, canvas_w, canvas_h]],
+            };
+            self.record_tile_scan(cmd, &dirty, self.ring[ci].bounds_result.buffer);
+            self.ring[ci].bounds_generation = Some(self.shell_generation);
+            self.cb1_tiles_valid = true;
+            self.cb1_dirty = Some(Vec::new());
+            self.tiles_generation = Some(self.shell_generation);
+            let m = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+            unsafe { d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&m)) };
+        }
         unsafe {
-            d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&before));
             d.device.cmd_begin_rendering(
                 cmd,
                 &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachments),
@@ -3482,6 +3568,9 @@ impl Engine {
                 Bind::Sampled(chroma.view, self.linear),
                 Bind::Buffer(map_params),
                 Bind::Buffer(tables),
+                Bind::Sampled(shell.map_or(luma.view, |(_, view, _)| view), self.linear),
+                Bind::Buffer(gui_coeff),
+                Bind::Buffer(self.cb1_tiles.buffer),
             ],
         );
         gpu::push_constants(d, cmd, pipe, &push);
@@ -3493,13 +3582,57 @@ impl Engine {
             }
             d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&after));
         }
-        let wait_stage = vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
-        self.queue_frame(ci, waits, wait_stage, f.release_wait, out_fd, None)
+        if shell.is_some() {
+            // a later frame's scan rewrites the tiles this one read
+            let m = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)];
+            unsafe { d.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&m)) };
+        }
+        let mut wait_stage = vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
+        if scan {
+            // the scan reads the shell's layer too
+            wait_stage |= vk::PipelineStageFlags2::COMPUTE_SHADER;
+        }
+        self.queue_frame(ci, waits, wait_stage, f.release_wait, out_fd, shell.map(|(_, _, fd)| fd))
+    }
+
+    /// cb1_tiles.comp over the shell's layer (acquired already) into
+    /// cb1_tiles: the tiles `dirty` touches, then the occupied count, copied
+    /// to `bounds` for collect_frame (zero: a transparent overlay is bypassed).
+    fn record_tile_scan(&self, cmd: vk::CommandBuffer, dirty: &[[u32; 4]], bounds: vk::Buffer) {
+        let d = &self.d;
+        let [canvas_w, canvas_h] = self.canvas;
+        let cb1_grid = cb1_tiles(self.canvas);
+        let sh = self.sources.shell().unwrap();
+        let tiles = crate::damage::tile_rects(dirty, CB1_TILE, cb1_grid);
+        let flip = self.sources.shell_flip as u32;
+        let binds = [Bind::Sampled(sh.image.view, self.linear), Bind::Buffer(self.cb1_tiles.buffer)];
+        gpu::compute_barrier(d, cmd);
+        for (i, t) in tiles.iter().enumerate() {
+            let push = [canvas_w, canvas_h, cb1_grid.0, cb1_grid.1, t[0], t[1], 0u32, flip];
+            if i == 0 {
+                self.dispatch(cmd, &self.cb1_tiles_pipe, &binds, &push, (t[2] - t[0], t[3] - t[1]));
+            } else {
+                gpu::push_constants(d, cmd, &self.cb1_tiles_pipe, &push);
+                unsafe { d.device.cmd_dispatch(cmd, t[2] - t[0], t[3] - t[1], 1) };
+            }
+        }
+        gpu::compute_barrier(d, cmd);
+        self.dispatch(
+            cmd,
+            &self.cb1_tiles_pipe,
+            &binds,
+            &[canvas_w, canvas_h, cb1_grid.0, cb1_grid.1, 0, 0, 1u32, flip],
+            (1, 1),
+        );
+        gpu::compute_barrier(d, cmd);
+        let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4 }];
+        unsafe { d.device.cmd_copy_buffer(cmd, self.cb1_tiles.buffer, bounds, &region) };
     }
 
     fn record_submit(&mut self, f: &FrameIn, ci: usize, waits: &[vk::Semaphore], check: bool) -> Result<u64> {
         let [canvas_w, canvas_h] = self.canvas;
-        let cb1_grid = cb1_tiles(self.canvas);
         let slot = self.ring[ci].slot();
         let p = &*self.plan;
         let out = self.outputs.get(f.output as usize).and_then(|o| o.as_ref()).ok_or(Error::Missing("output"))?;
@@ -3725,43 +3858,18 @@ impl Engine {
             let sh = self.sources.shell().unwrap();
             gpu::acquire_foreign_images(d, cmd, &[sh.image.image]);
             shell_read = Some(sh.fd);
-            let full = [[0, 0, canvas_w, canvas_h]];
             let dirty = match (self.cb1_tiles_valid, self.cb1_dirty.take()) {
                 (true, Some(rects)) => rects,
-                _ => full.to_vec(),
+                _ => vec![[0, 0, canvas_w, canvas_h]],
             };
-            let tiles = crate::damage::tile_rects(&dirty, CB1_TILE, cb1_grid);
-            let flip = self.sources.shell_flip as u32;
-            let binds = [Bind::Sampled(sh.image.view, self.linear), Bind::Buffer(self.cb1_tiles.buffer)];
-            gpu::compute_barrier(d, cmd);
-            for (i, t) in tiles.iter().enumerate() {
-                let push = [canvas_w, canvas_h, cb1_grid.0, cb1_grid.1, t[0], t[1], 0u32, flip];
-                if i == 0 {
-                    self.dispatch(cmd, &self.cb1_tiles_pipe, &binds, &push, (t[2] - t[0], t[3] - t[1]));
-                } else {
-                    gpu::push_constants(d, cmd, &self.cb1_tiles_pipe, &push);
-                    unsafe { d.device.cmd_dispatch(cmd, t[2] - t[0], t[3] - t[1], 1) };
-                }
-            }
-            gpu::compute_barrier(d, cmd);
-            self.dispatch(
-                cmd,
-                &self.cb1_tiles_pipe,
-                &binds,
-                &[canvas_w, canvas_h, cb1_grid.0, cb1_grid.1, 0, 0, 1u32, flip],
-                (1, 1),
-            );
-            gpu::compute_barrier(d, cmd);
-            let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4 }];
-            unsafe {
-                d.device.cmd_copy_buffer(cmd, self.cb1_tiles.buffer, self.ring[ci].bounds_result.buffer, &region)
-            };
+            self.record_tile_scan(cmd, &dirty, self.ring[ci].bounds_result.buffer);
             self.ring[ci].bounds_generation = Some(self.shell_generation);
             if !self.cb1_tiles_valid {
                 eprintln!("dvvk: native CB1 OSD (GPU tile occupancy)");
             }
             self.cb1_tiles_valid = true;
             self.cb1_dirty = Some(Vec::new());
+            self.tiles_generation = Some(self.shell_generation);
             self.ring[ci].prepared = true;
         }
         stamp(cmd, 9);

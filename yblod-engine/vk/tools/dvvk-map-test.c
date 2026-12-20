@@ -80,9 +80,11 @@
  *     --active X0,Y0,X1,Y1  the picture's active area in the frame: the
  *                        engine's output is black outside it (default: the
  *                        frame's L5, or all of it)
- *   The lean pass (DVVK_FRAME_LEAN: shaders/lean.frag), with --output sdr
- *   --sdr-video and --out: its picture computed on the CPU in double
- *   precision from the decoded planes, in the engine's output bytes:
+ *   The lean pass (DVVK_FRAME_LEAN: shaders/lean.frag), with --out and
+ *   --output sdr --sdr-video, or --output hdr10 (a plain HDR10 video, limited
+ *   range: its codes as they are): its picture computed on the CPU in double
+ *   precision from the decoded planes, in the engine's output bytes, with
+ *   --overlay's layer over it (HDR10: in --white's light, default 203):
  *     --lean PLANES      a picture's planes (dvvk-bench --planes)
  *     --picture W,H,BITS its size and depth (8 or 10)
  *     --dest X,Y,W,H     where it is in the canvas (--size; --active: the
@@ -134,9 +136,95 @@ static double lean_bilinear(const unsigned char *pl, int bytes, int pw, int ph, 
                  fx * lean_texel(pl, bytes, pw, ph, comps, c, x + 1, y + 1));
 }
 
-/* --lean: the canvas (W x H, XRGB8888) as lean.frag draws it */
+/* --lean --overlay: the layer's pixel (x clamped to the canvas), premultiplied
+ * 8-bit sRGB as the pass reads it: R, G, B (at most A), A */
+static void lean_layer(const unsigned char *layer, int W, int x, int y, int p[4])
+{
+    const unsigned char *lp = layer + ((size_t)y * W + (x < 0 ? 0 : x >= W ? W - 1 : x)) * 4;
+    p[3] = lp[3];
+    for (int k = 0; k < 3; k++)
+        p[k] = lp[2 - k] < lp[3] ? lp[2 - k] : lp[3];
+}
+
+/* --lean, HDR10: the layer's pixel in the output's 12-bit codes, its
+ * coverage in c[3]: sRGB decoded, BT.709 to BT.2020 (the matrix
+ * dvvk-bench's GUI colour composes), `white` cd/m2 its white, PQ, BT.2020
+ * Y'CbCr in limited range */
+static void lean_layer_codes(const unsigned char *layer, int W, int x, int y, double white, double c[4])
+{
+    static const double m[9] = {.6274, .3293, .0433, .0691, .9195, .0114, .0164, .0880, .8956};
+    int p[4];
+    lean_layer(layer, W, x, y, p);
+    c[0] = c[1] = c[2] = c[3] = 0;
+    if (!p[3])
+        return;
+    double s[3], rgb[3];
+    for (int k = 0; k < 3; k++) {
+        const double v = (double)p[k] / p[3];
+        s[k] = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+    }
+    for (int k = 0; k < 3; k++) {
+        const double l = (m[3 * k] * s[0] + m[3 * k + 1] * s[1] + m[3 * k + 2] * s[2]) * white / 10000.0;
+        const double e = pow(l < 0 ? 0 : l, 2610.0 / 16384.0);
+        rgb[k] = pow((3424.0 / 4096.0 + 2413.0 / 128.0 * e) / (1.0 + 2392.0 / 128.0 * e), 2523.0 / 32.0);
+    }
+    const double yy = 0.2627 * rgb[0] + 0.6780 * rgb[1] + 0.0593 * rgb[2];
+    c[0] = 256.0 + 3504.0 * yy;
+    c[1] = 2048.0 + 3584.0 * (rgb[2] - yy) / 1.8814;
+    c[2] = 2048.0 + 3584.0 * (rgb[0] - yy) / 1.4746;
+    c[3] = p[3] / 255.0;
+}
+
+/* --lean, HDR10: the canvas (W x H) in the tunnel's 4:2:2 words as
+ * lean.frag draws them: a pixel's luma, its pair's chroma sample at the
+ * even pixel (Cb there, Cr on the odd one), the codes as they are; the
+ * layer blended in 12-bit codes as the pack blends it (the luma by its own
+ * pixel, the chroma 1-2-1 about the even one) */
+static void lean_frame_hdr10(const unsigned char *planes, const int pic[3], const int dest[4], const int area[4],
+                             int top_left, const uint32_t black[3], const unsigned char *layer, double white,
+                             unsigned char *o, int W, int H)
+{
+    const int pw = pic[0], ph = pic[1], bytes = pic[2] > 8 ? 2 : 1;
+    const unsigned char *chroma = planes + (size_t)pw * ph * bytes;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const int odd = x & 1, even = x & ~1;
+            const int inside = x >= dest[0] && x >= area[0] && y >= dest[1] && y >= area[1] &&
+                               x < dest[0] + dest[2] && x < area[2] && y < dest[1] + dest[3] && y < area[3];
+            int yy = (int)black[0], c = (int)black[odd ? 2 : 1];
+            if (inside) {
+                const double u = (x - dest[0] + 0.5) * pw / dest[2], v = (y - dest[1] + 0.5) * ph / dest[3];
+                const double ue = (even - dest[0] + 0.5) * pw / dest[2];
+                yy = (int)floor(lean_bilinear(planes, bytes, pw, ph, 1, 0, u, v) + 0.5);
+                c = (int)floor(lean_bilinear(chroma, bytes, pw / 2, ph / 2, 2, odd, ue * 0.5 + 0.25,
+                                             v * 0.5 + (top_left ? 0.25 : 0.0)) + 0.5);
+            }
+            if (layer) {
+                double l[4], m[4], r[4];
+                lean_layer_codes(layer, W, even - 1, y, white, l);
+                lean_layer_codes(layer, W, even, y, white, m);
+                lean_layer_codes(layer, W, even + 1, y, white, r);
+                const double *g = odd ? r : m;
+                if (g[3] > 0)
+                    yy = (int)floor(yy * (1 - g[3]) + g[0] * g[3] + 0.5);
+                const double coverage = (l[3] + 2 * m[3] + r[3]) * 0.25;
+                const int k = 1 + odd;
+                if (coverage > 0)
+                    c = (int)floor(c * (1 - coverage) + (l[k] * l[3] + 2 * m[k] * m[3] + r[k] * r[3]) * 0.25 + 0.5);
+            }
+            unsigned char *p = o + ((size_t)y * W + x) * 4;
+            p[0] = (unsigned char)((c & 15) << 4 | (yy & 15));
+            p[1] = (unsigned char)(yy >> 4);
+            p[2] = (unsigned char)(c >> 4);
+            p[3] = 0xff;
+        }
+}
+
+/* --lean: the canvas (W x H, XRGB8888) as lean.frag draws it, with the
+ * layer (premultiplied sRGB) over the display's codes before the dither */
 static void lean_frame(const dvvk_map_gpu *g, const uint32_t *tables, const unsigned char *planes, const int pic[3],
-                       const int dest[4], const int area[4], int top_left, unsigned char *o, int W, int H)
+                       const int dest[4], const int area[4], int top_left, const unsigned char *layer,
+                       unsigned char *o, int W, int H)
 {
     const int pw = pic[0], ph = pic[1], bytes = pic[2] > 8 ? 2 : 1;
     const unsigned char *chroma = planes + (size_t)pw * ph * bytes;
@@ -161,9 +249,16 @@ static void lean_frame(const dvvk_map_gpu *g, const uint32_t *tables, const unsi
                         c[k] = g->out_code[0] * rgb[k] + g->out_code[1];
                 }
             }
+            int lp[4] = {0, 0, 0, 0};
+            if (layer)
+                lean_layer(layer, W, x, y, lp);
             unsigned char *p = o + ((size_t)y * W + x) * 4;
             for (int k = 0; k < 3; k++) {
-                const double v = black ? (double)g->black_out[k] : c[k];
+                double v = black ? (double)g->black_out[k] : c[k];
+                if (lp[3]) {
+                    const double al = lp[3] / 255.0;
+                    v = (g->out_code[0] * (lp[k] / 255.0) + g->out_code[1] * al) + (1.0 - al) * v;
+                }
                 p[2 - k] = (unsigned char)dvvk_map_sdr_code(g, tables, (v - g->out_code[1]) / g->out_code[0],
                                                             (uint32_t)x, (uint32_t)y);
             }
@@ -468,6 +563,7 @@ int main(int argc, char **argv)
     dvvk_display_primaries display = {0};
     int active[4] = {-1, -1, -1, -1};
     int i = 1, failed = 0;
+    double gui_white = 203.0;   /* --lean, HDR10: the layer's white */
     for (; i < argc && argv[i][0] == '-'; i++) {
         if (!strcmp(argv[i], "--n") && i + 1 < argc)
             n = atoi(argv[++i]);
@@ -509,7 +605,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--active") && i + 1 < argc)
             sscanf(argv[++i], "%d,%d,%d,%d", &active[0], &active[1], &active[2], &active[3]);
         else if (!strcmp(argv[i], "--white") && i + 1 < argc)
-            mode.peak_nits = (float)atof(argv[++i]);
+            gui_white = mode.peak_nits = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--black") && i + 1 < argc)
             minimum = mode.min_nits = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--gamma22"))
@@ -560,6 +656,9 @@ int main(int argc, char **argv)
             return fprintf(stderr, "unknown option %s\n", argv[i]), 2;
     }
     const int sdr = mode.mode == DVVK_OUTPUT_SDR;
+    /* --lean, HDR10: --white is the layer's (the plain HDR10 output has no display white) */
+    if (lean && mode.mode == DVVK_OUTPUT_HDR10)
+        mode.peak_nits = 0;
     const int lldv = mode.mode == DVVK_OUTPUT_LLDV, expert = lldv || target;
     if (expert) {
         mode.flags = lldv ? (bits10 ? DVVK_LLDV_10BIT : 0) : DVVK_HDR10_TARGET;
@@ -966,23 +1065,30 @@ int main(int argc, char **argv)
             }
             free(fb);
         }
-        if (lean && outpath && sdr) {
-            size_t psize;
+        if (lean && outpath && (sdr || mode.mode == DVVK_OUTPUT_HDR10)) {
+            size_t psize, lsize = 0;
             unsigned char *planes = load(lean, &psize);
             const size_t want = (size_t)picture[0] * picture[1] * 3 / 2 * (picture[2] > 8 ? 2 : 1);
             if (!planes || picture[0] <= 0 || picture[1] <= 0 || dest[2] <= 0 || dest[3] <= 0 || psize < want)
                 return fprintf(stderr, "%s: can't read a %dx%d %d-bit picture's planes (--picture, --dest)\n", lean,
                                picture[0], picture[1], picture[2]), 1;
+            unsigned char *layer = overlay ? load(overlay, &lsize) : NULL;
+            if (overlay && (!layer || lsize < (size_t)W * H * 4))
+                return fprintf(stderr, "%s: can't read a %dx%d BGRA overlay\n", overlay, W, H), 1;
             const int area[4] = {active[0] < 0 ? 0 : active[0], active[1] < 0 ? 0 : active[1],
                                  active[2] < 0 ? W : active[2], active[3] < 0 ? H : active[3]};
             unsigned char *o = malloc((size_t)W * H * 4);
-            lean_frame(g, tables, planes, picture, dest, area, top_left, o, W, H);
+            if (sdr)
+                lean_frame(g, tables, planes, picture, dest, area, top_left, layer, o, W, H);
+            else
+                lean_frame_hdr10(planes, picture, dest, area, top_left, stream_black, layer, gui_white, o, W, H);
+            free(layer);
             FILE *f = fopen(outpath, "wb");
             if (!f || fwrite(o, 1, (size_t)W * H * 4, f) != (size_t)W * H * 4)
                 return fprintf(stderr, "%s: can't write\n", outpath), 1;
             fclose(f);
-            printf("  lean: %s, %dx%d %d-bit at %d,%d %dx%d, chroma %s\n", lean, picture[0], picture[1], picture[2],
-                   dest[0], dest[1], dest[2], dest[3], top_left ? "top left" : "left");
+            printf("  lean: %s, %dx%d %d-bit at %d,%d %dx%d, chroma %s%s\n", lean, picture[0], picture[1], picture[2],
+                   dest[0], dest[1], dest[2], dest[3], top_left ? "top left" : "left", overlay ? ", the layer over it" : "");
             free(o);
             free(planes);
         }

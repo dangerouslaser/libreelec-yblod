@@ -138,6 +138,9 @@
  *                        modifiers with an auxiliary (compression) plane
  *                        are left out
  *     --lean-modifier M  --lean with images of modifier M (hex; 0: linear)
+ *     --overlay-modifier M  the overlay buffers ABGR8888 of modifier M (hex),
+ *                        as Kodi's GUI buffer or Qt's pages, drawn by GLES
+ *                        (EGL, loaded at run time)
  *     --planes PREFIX    each dumped picture's decoded planes as PREFIX.N
  *                        (the luma, then the chroma's Cb, Cr pairs, a sample
  *                        a byte, or two little-endian bytes for a 10-bit
@@ -161,6 +164,11 @@
 #include <sys/mman.h>
 #include <xf86drmMode.h>
 #include <fcntl.h>
+#include <dlfcn.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -336,8 +344,20 @@ static int fill_bo(struct bo *b, const uint8_t *src)
 {
     uint32_t stride = 0;
     void *map = NULL;
-    uint8_t *p = gbm_bo_map(b->bo, 0, 0, W, H, GBM_BO_TRANSFER_WRITE, &stride, &map);
-    if (!p)
+    uint8_t *m = NULL, *p;
+    size_t len = 0;
+    /* a linear buffer through its dma-buf, as read_bo */
+    if (b->linear) {
+        size_t off = gbm_bo_get_offset(b->bo, 0);
+        len = off + (size_t)b->stride * H;
+        m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
+        if (m == MAP_FAILED)
+            return -1;
+        struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
+        ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &sync);
+        p = m + off;
+        stride = b->stride;
+    } else if (!(p = gbm_bo_map(b->bo, 0, 0, W, H, GBM_BO_TRANSFER_WRITE, &stride, &map)))
         return -1;
     if (bo_format == GBM_FORMAT_ABGR16161616F) {
         /* BGRA8 premultiplied sRGB -> RGBA half, premultiplied linear */
@@ -352,13 +372,125 @@ static int fill_bo(struct bo *b, const uint8_t *src)
                 row[4 * x + 3] = half(a);
             }
         }
+    } else
+        for (int y = 0; y < H; y++)
+            memcpy(p + (size_t)y * stride, src + (size_t)y * W * 4, W * 4);
+    if (m) {
+        struct dma_buf_sync sync = {DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE};
+        ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &sync);
+        munmap(m, len);
+    } else
         gbm_bo_unmap(b->bo, map);
-        return 0;
-    }
-    for (int y = 0; y < H; y++)
-        memcpy(p + (size_t)y * stride, src + (size_t)y * W * 4, W * 4);
-    gbm_bo_unmap(b->bo, map);
     return 0;
+}
+
+/* --overlay-modifier: a buffer the CPU cannot write (a tiled or compressed
+ * layout), drawn by GLES: `bgra` uploaded, then blitted into the buffer
+ * imported as an EGL image. `db` describes the buffer for the engine. */
+static int draw_bo(struct gbm_device *gbm, struct bo *b, uint64_t modifier, const uint8_t *bgra, dvvk_dmabuf *db)
+{
+    static EGLDisplay dpy = EGL_NO_DISPLAY;
+    static PFNEGLCREATEIMAGEKHRPROC create_image;
+    static PFNEGLDESTROYIMAGEKHRPROC destroy_image;
+    static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_texture;
+    static void (*gen_textures)(GLsizei, GLuint *), (*bind_texture)(GLenum, GLuint), (*gen_framebuffers)(GLsizei, GLuint *),
+        (*bind_framebuffer)(GLenum, GLuint), (*finish)(void),
+        (*framebuffer_texture)(GLenum, GLenum, GLenum, GLuint, GLint),
+        (*tex_image)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *),
+        (*blit)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum),
+        (*delete_textures)(GLsizei, const GLuint *), (*delete_framebuffers)(GLsizei, const GLuint *);
+    static GLenum (*status)(GLenum);
+    if (dpy == EGL_NO_DISPLAY) {
+        void *egl = dlopen("libEGL.so.1", RTLD_NOW);
+        void *(*proc)(const char *) = egl ? (void *(*)(const char *))dlsym(egl, "eglGetProcAddress") : NULL;
+        if (!proc)
+            return fprintf(stderr, "dvvk-bench: --overlay-modifier: no libEGL.so.1\n"), -1;
+#define P(v, name) (*(void **)&v = dlsym(egl, name) ? dlsym(egl, name) : (void *)proc(name))
+        PFNEGLGETPLATFORMDISPLAYEXTPROC platform_display;
+        EGLBoolean (*init)(EGLDisplay, EGLint *, EGLint *), (*bind_api)(EGLenum),
+            (*make_current)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+        EGLContext (*create_context)(EGLDisplay, EGLConfig, EGLContext, const EGLint *);
+        P(platform_display, "eglGetPlatformDisplayEXT"), P(init, "eglInitialize"), P(bind_api, "eglBindAPI");
+        P(create_context, "eglCreateContext"), P(make_current, "eglMakeCurrent");
+        P(create_image, "eglCreateImageKHR"), P(destroy_image, "eglDestroyImageKHR");
+        P(image_texture, "glEGLImageTargetTexture2DOES"), P(gen_textures, "glGenTextures");
+        P(bind_texture, "glBindTexture"), P(gen_framebuffers, "glGenFramebuffers"), P(bind_framebuffer, "glBindFramebuffer");
+        P(finish, "glFinish"), P(framebuffer_texture, "glFramebufferTexture2D"), P(tex_image, "glTexImage2D");
+        P(blit, "glBlitFramebuffer"), P(delete_textures, "glDeleteTextures"), P(delete_framebuffers, "glDeleteFramebuffers");
+        P(status, "glCheckFramebufferStatus");
+#undef P
+        const EGLint ctx_attribs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
+        EGLDisplay d = platform_display ? platform_display(EGL_PLATFORM_GBM_KHR, gbm, NULL) : EGL_NO_DISPLAY;
+        EGLContext ctx = d != EGL_NO_DISPLAY && init(d, NULL, NULL) && bind_api(EGL_OPENGL_ES_API)
+                             ? create_context(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attribs) : EGL_NO_CONTEXT;
+        if (ctx == EGL_NO_CONTEXT || !make_current(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx) || !create_image || !blit)
+            return fprintf(stderr, "dvvk-bench: --overlay-modifier: no surfaceless GLES 3 context\n"), -1;
+        dpy = d;
+    }
+    b->bo = gbm_bo_create_with_modifiers2(gbm, W, H, GBM_FORMAT_ABGR8888, &modifier, 1, GBM_BO_USE_RENDERING);
+    if (!b->bo)
+        return fprintf(stderr, "dvvk-bench: --overlay-modifier: GBM cannot allocate %#llx\n",
+                       (unsigned long long)modifier), -1;
+    int planes = gbm_bo_get_plane_count(b->bo);
+    *db = (dvvk_dmabuf){.width = (uint32_t)W, .height = (uint32_t)H, .format = DRM_FORMAT_ABGR8888,
+                        .modifier = modifier, .num_planes = (uint32_t)planes, .fd = {-1, -1, -1, -1}};
+    EGLint attribs[64];
+    int n = 0;
+    attribs[n++] = EGL_WIDTH, attribs[n++] = W, attribs[n++] = EGL_HEIGHT, attribs[n++] = H;
+    attribs[n++] = EGL_LINUX_DRM_FOURCC_EXT, attribs[n++] = DRM_FORMAT_ABGR8888;
+    static const EGLint names[4][5] = {
+        {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT,
+         EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT},
+        {EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT,
+         EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT},
+        {EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT,
+         EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT},
+        {EGL_DMA_BUF_PLANE3_FD_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT,
+         EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT}};
+    for (int i = 0; i < planes && i < 4; i++) {
+        db->fd[i] = gbm_bo_get_fd_for_plane(b->bo, i);
+        db->offset[i] = gbm_bo_get_offset(b->bo, i);
+        db->stride[i] = gbm_bo_get_stride_for_plane(b->bo, i);
+        attribs[n++] = names[i][0], attribs[n++] = db->fd[i];
+        attribs[n++] = names[i][1], attribs[n++] = db->offset[i];
+        attribs[n++] = names[i][2], attribs[n++] = db->stride[i];
+        attribs[n++] = names[i][3], attribs[n++] = (EGLint)(modifier & 0xffffffff);
+        attribs[n++] = names[i][4], attribs[n++] = (EGLint)(modifier >> 32);
+    }
+    attribs[n] = EGL_NONE;
+    EGLImageKHR image = create_image(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attribs);
+    if (image == EGL_NO_IMAGE_KHR)
+        return fprintf(stderr, "dvvk-bench: --overlay-modifier: EGL cannot import %#llx\n",
+                       (unsigned long long)modifier), -1;
+    /* ABGR8888 is R, G, B, A in memory: GL's RGBA */
+    uint8_t *rgba = malloc((size_t)W * H * 4);
+    for (size_t i = 0; i < (size_t)W * H; i++)
+        rgba[i * 4 + 0] = bgra[i * 4 + 2], rgba[i * 4 + 1] = bgra[i * 4 + 1], rgba[i * 4 + 2] = bgra[i * 4 + 0],
+        rgba[i * 4 + 3] = bgra[i * 4 + 3];
+    GLuint tex[2], fbo[2];
+    gen_textures(2, tex);
+    gen_framebuffers(2, fbo);
+    bind_texture(GL_TEXTURE_2D, tex[0]);
+    tex_image(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    bind_texture(GL_TEXTURE_2D, tex[1]);
+    image_texture(GL_TEXTURE_2D, image);
+    bind_framebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
+    framebuffer_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
+    bind_framebuffer(GL_DRAW_FRAMEBUFFER, fbo[1]);
+    framebuffer_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
+    int ok = status(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && status(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (ok)
+        blit(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    finish();
+    bind_framebuffer(GL_READ_FRAMEBUFFER, 0);
+    bind_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    delete_framebuffers(2, fbo);
+    delete_textures(2, tex);
+    destroy_image(dpy, image);
+    free(rgba);
+    b->fd = db->fd[0];
+    b->stride = db->stride[0];
+    return ok ? 0 : (fprintf(stderr, "dvvk-bench: --overlay-modifier: framebuffer incomplete\n"), -1);
 }
 
 static int read_bo(struct bo *b, uint8_t *dst)
@@ -441,7 +573,7 @@ int main(int argc, char **argv)
     int dump_at[MAX_DUMPS], dumps = 0, dumped = 0, metadata_frames = 2;
     const char *metadata_prefix = NULL, *planes_prefix = NULL;
     int lean = 0;
-    uint64_t lean_modifier = DRM_FORMAT_MOD_INVALID;
+    uint64_t lean_modifier = DRM_FORMAT_MOD_INVALID, ov_modifier = DRM_FORMAT_MOD_INVALID;
     double start = 0, rate = 23.976, white = 203.0, black = 0;
     unsigned sdr_flags = 0, sdr_gamma = 0;
     /* lldv, --target: the display */
@@ -538,6 +670,8 @@ int main(int argc, char **argv)
             lean = 1;
         else if (!strcmp(argv[i], "--lean-modifier") && i + 1 < argc)
             lean = 1, lean_modifier = strtoull(argv[++i], NULL, 16);
+        else if (!strcmp(argv[i], "--overlay-modifier") && i + 1 < argc)
+            ov_modifier = strtoull(argv[++i], NULL, 16);
         else if (!strcmp(argv[i], "--planes") && i + 1 < argc)
             planes_prefix = argv[++i];
         else if (!strcmp(argv[i], "--metadata-frames") && i + 1 < argc)
@@ -649,6 +783,7 @@ int main(int argc, char **argv)
     int drm = open(node, O_RDWR | O_CLOEXEC);
     struct gbm_device *gbm = gbm_create_device(drm);
     struct bo out[SLOTS], ov[2] = {0};
+    dvvk_dmabuf ov_db[2] = {0};
     dvvk_dmabuf images[SLOTS];
     uint64_t mods[64] = {lean_modifier};
     int nmods = 1;
@@ -746,7 +881,8 @@ int main(int argc, char **argv)
         }
         if (fp16)
             bo_format = GBM_FORMAT_ABGR16161616F;
-        if (make_bo(gbm, &ov[0]) || make_bo(gbm, &ov[1]) || fill_bo(&ov[0], a) || fill_bo(&ov[1], b))
+        if (ov_modifier != DRM_FORMAT_MOD_INVALID ? draw_bo(gbm, &ov[0], ov_modifier, a, &ov_db[0]) || draw_bo(gbm, &ov[1], ov_modifier, b, &ov_db[1])
+                                                  : make_bo(gbm, &ov[0]) || make_bo(gbm, &ov[1]) || fill_bo(&ov[0], a) || fill_bo(&ov[1], b))
             return fprintf(stderr, "overlay buffers failed\n"), 1;
         free(a);
         free(b);
@@ -955,6 +1091,8 @@ int main(int argc, char **argv)
             }
             dvvk_dmabuf db = {.width = W, .height = H, .format = fp16 ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ARGB8888, .modifier = DRM_FORMAT_MOD_LINEAR,
                               .num_planes = 1, .fd = {ov[which].fd, -1, -1, -1}, .stride = {ov[which].stride}};
+            if (ov_modifier != DRM_FORMAT_MOD_INVALID)
+                db = ov_db[which];
             if (dvvk_set_overlay_ex(e, &db, (uint64_t)n + 1, flip ? DVVK_OVERLAY_FLIP_Y : 0))
                 return fprintf(stderr, "overlay refused\n"), 1;
         }
