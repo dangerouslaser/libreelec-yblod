@@ -1698,6 +1698,8 @@ impl Engine {
         if !self.d.draws {
             return Err(Error::Unsupported("the lean pass: no graphics queue or dynamic rendering".into()));
         }
+        // made now rather than at the first lean frame
+        self.ensure_lean()?;
         if [b.width, b.height] != self.canvas || !(1..=4).contains(&b.num_planes) {
             return Err(Error::Unsupported("output image size or planes".into()));
         }
@@ -3311,19 +3313,9 @@ impl Engine {
         if self.scaler_next == Some(self.scaler) {
             self.scaler_next = None;
         }
-        if self.lean.is_none() {
-            let sampled = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
-            let storage = vk::DescriptorType::STORAGE_BUFFER;
-            self.lean = Some(Pipeline::new_graphics(
-                &self.d,
-                "lean.vert",
-                "lean.frag",
-                &[sampled, sampled, storage, storage, sampled, storage, storage],
-                std::mem::size_of::<LeanPush>() as u32,
-                vk::Format::B8G8R8A8_UNORM,
-            )?);
-            self.d.save_pipeline_cache();
-        }
+        self.ensure_lean()?;
+        // the full pass's variants, for the frame the lean pass will not take
+        self.prewarm();
         if let Some(b) = &self.boost {
             b.frame();
         }
@@ -3363,6 +3355,23 @@ impl Engine {
         }
         self.prev_overlay = gui;
         Ok((0, ticket))
+    }
+
+    fn ensure_lean(&mut self) -> Result<()> {
+        if self.lean.is_none() {
+            let sampled = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
+            let storage = vk::DescriptorType::STORAGE_BUFFER;
+            self.lean = Some(Pipeline::new_graphics(
+                &self.d,
+                "lean.vert",
+                "lean.frag",
+                &[sampled, sampled, storage, storage, sampled, storage, storage],
+                std::mem::size_of::<LeanPush>() as u32,
+                vk::Format::B8G8R8A8_UNORM,
+            )?);
+            self.d.save_pipeline_cache();
+        }
+        Ok(())
     }
 
     /// The lean pass's HDR10: HDR10 output with the source's signal of a

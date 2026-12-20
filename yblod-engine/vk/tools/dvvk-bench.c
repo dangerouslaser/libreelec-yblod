@@ -34,6 +34,8 @@
  *     --view-from N      the view from picture N on (none before); the
  *                        summary then gives submit's longest call from
  *                        picture N on (with --scaler-from: from the earlier)
+ *     --view-every K     with --view-from: the view taken off and set
+ *                        again every K pictures (dvvk_set_view NULL)
  *     --overlay FILE     the overlay: raw BGRA of the canvas's size (ARGB8888 bytes, as
  *                        `ffmpeg -i shot.png -vf scale=3840:2160 -pix_fmt bgra
  *                        -f rawvideo FILE`), premultiplied; pixels inside
@@ -138,7 +140,11 @@
  *                        ARGB8888 (IN_FORMATS; printed); dumps are read
  *                        back through gbm_bo_map, so with --dump the
  *                        modifiers with an auxiliary (compression) plane
- *                        are left out
+ *                        are left out; a picture the lean pass refuses
+ *                        (-2) is drawn without the flag into a linear
+ *                        buffer of its slot, and a change of pass prints
+ *                        the picture, its submit time and how long after
+ *                        the submit it was done
  *     --lean-modifier M  --lean with images of modifier M (hex; 0: linear)
  *     --overlay-modifier M  the overlay buffers ABGR8888 of modifier M (hex),
  *                        as Kodi's GUI buffer or Qt's pages, drawn by GLES
@@ -568,7 +574,7 @@ int main(int argc, char **argv)
     int frames = 240, fel = 1, scaler = DVVK_EL_ANNEXB, have_dest = 0, desktop = 0, fp16 = 0, cb1 = 0, flip = 0;
     unsigned cm4 = 0, cm4_trigger = 0, cm4_headroom = 20, tv_peak = 0, no_l2 = 0, output = DVVK_OUTPUT_DV;
     int hdr10plus_v0 = 0, upscaler = DVVK_SCALER_BILINEAR, scaler_from = 0, have_view = 0, view_from = 0,
-        overlay_from = 0, have_view_dest = 0;
+        view_every = 0, overlay_from = 0, have_view_dest = 0;
     unsigned vdx = 0, vdy = 0, vdw = 0, vdh = 0;
     dvvk_view view = {{0, 0, 0, 0}, 0.0f, 1.0f, {0, 0}};
     uint32_t last_dm_status = UINT32_MAX;
@@ -651,6 +657,8 @@ int main(int argc, char **argv)
             have_view_dest = 1;
         } else if (!strcmp(argv[i], "--view-from") && i + 1 < argc)
             view_from = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--view-every") && i + 1 < argc)
+            view_every = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--brightness") && i + 1 < argc)
             view.brightness = (float)atof(argv[++i]), have_view = 1;
         else if (!strcmp(argv[i], "--contrast") && i + 1 < argc)
@@ -786,7 +794,8 @@ int main(int argc, char **argv)
         return fprintf(stderr, "can't decode %s\n", file), 1;
     int drm = open(node, O_RDWR | O_CLOEXEC);
     struct gbm_device *gbm = gbm_create_device(drm);
-    struct bo out[SLOTS], ov[2] = {0};
+    /* with --lean, full[i]: slot i's linear buffer (engine slot SLOTS + i) */
+    struct bo out[SLOTS], full[SLOTS], ov[2] = {0};
     dvvk_dmabuf ov_db[2] = {0};
     dvvk_dmabuf images[SLOTS];
     uint64_t mods[64] = {lean_modifier};
@@ -804,7 +813,8 @@ int main(int argc, char **argv)
             return fprintf(stderr, "dvvk-bench: --lean: no modifier without an auxiliary plane to dump\n"), 1;
     }
     for (int i = 0; i < SLOTS; i++)
-        if (lean ? make_image(gbm, &out[i], mods, nmods, &images[i]) : make_bo(gbm, &out[i]))
+        if (lean ? make_image(gbm, &out[i], mods, nmods, &images[i]) || make_bo(gbm, &full[i])
+                 : make_bo(gbm, &out[i]))
             return fprintf(stderr, "gbm_bo_create failed\n"), 1;
     if (lean)
         printf("dvvk-bench: --lean: output images of modifier %#llx, %u plane(s)\n",
@@ -840,7 +850,8 @@ int main(int argc, char **argv)
     if (have_view && !view_from && dvvk_set_view(e, &view))
         return fprintf(stderr, "dvvk_set_view failed\n"), 1;
     for (int i = 0; i < SLOTS; i++)
-        if (lean ? dvvk_set_output_image(e, (uint32_t)i, &images[i])
+        if (lean ? dvvk_set_output_image(e, (uint32_t)i, &images[i]) ||
+                       dvvk_set_output(e, (uint32_t)(SLOTS + i), full[i].fd, full[i].stride)
                  : dvvk_set_output(e, (uint32_t)i, out[i].fd, out[i].stride))
             return fprintf(stderr, "dvvk_set_output failed\n"), 1;
 
@@ -904,6 +915,8 @@ int main(int argc, char **argv)
     struct dv_pair held[SLOTS];
     uint64_t tickets[SLOTS] = {0};
     int have[SLOTS] = {0};
+    /* --lean: the slot's picture is in its linear buffer; the last picture's pass */
+    int drawn_full[SLOTS] = {0}, last_full = -1;
     memset(held, 0, sizeof(held));
     double period = rate > 0 ? 1000.0 / rate : 0, t_next = now_ms();
     double submit_sum = 0, submit_max = 0, wait_sum = 0, change_max = 0;
@@ -1118,7 +1131,9 @@ int main(int argc, char **argv)
         ov_before = shows;
         if (upscaler && scaler_from && n == scaler_from && dvvk_set_scaler(e, (uint32_t)upscaler))
             return fprintf(stderr, "dvvk_set_scaler failed\n"), 1;
-        if (have_view && view_from && n == view_from && dvvk_set_view(e, &view))
+        if (have_view && view_from && n >= view_from &&
+            (view_every ? (n - view_from) % view_every == 0 : n == view_from) &&
+            dvvk_set_view(e, view_every && (n - view_from) / view_every % 2 ? NULL : &view))
             return fprintf(stderr, "dvvk_set_view failed\n"), 1;
         if (settle > 0 && n == frames - 1) {
             sleep_until(now_ms() + settle);
@@ -1130,6 +1145,13 @@ int main(int argc, char **argv)
         double ts = now_ms();
         uint64_t ticket = 0;
         int rv = dvvk_submit(e, &f, &ticket);
+        drawn_full[slot] = 0;
+        if (lean && rv == -2) {
+            f.flags &= ~DVVK_FRAME_LEAN;
+            f.output = (uint32_t)(SLOTS + slot);
+            rv = dvvk_submit(e, &f, &ticket);
+            drawn_full[slot] = 1;
+        }
         if (contract) {
             cb1_sent = rv == 0;
             cb1_pts = p.bl->pts;
@@ -1156,6 +1178,13 @@ int main(int argc, char **argv)
         tickets[slot] = ticket;
         held[slot] = p;
         have[slot] = 1;
+        if (lean && last_full >= 0 && drawn_full[slot] != last_full) {
+            dvvk_wait(e, ticket, UINT64_MAX);
+            printf("dvvk-bench: picture %d: %s: submit %.2f ms, done %.2f ms after it\n", n,
+                   drawn_full[slot] ? "lean -> full" : "full -> lean", sub, now_ms() - ts - sub);
+        }
+        if (lean)
+            last_full = drawn_full[slot];
         uint32_t hflags = (hdr10plus_v0 ? 0 : DVVK_HDR10PLUS_V1) | DVVK_HDR10PLUS_NO_DELAY;
         if (output == DVVK_OUTPUT_HDR10PLUS)
             print_hdr10plus(e, n, ticket, hflags, "late");
@@ -1169,7 +1198,7 @@ int main(int argc, char **argv)
                     snprintf(path, sizeof(path), "%s", dump);
                 else
                     snprintf(path, sizeof(path), "%s.%d", dump, n);
-                dump_bo(&out[slot], path);
+                dump_bo(drawn_full[slot] ? &full[slot] : &out[slot], path);
                 if (planes_prefix) {
                     snprintf(path, sizeof(path), "%s.%d", planes_prefix, n);
                     dump_planes(p.bl, path);
@@ -1192,7 +1221,7 @@ int main(int argc, char **argv)
     if (source == 3)
         printf("dvvk-bench: hdr10plus: %d pictures converted, %d not\n", h10p_converted, h10p_failed);
     if (dump && n && !dumps)
-        dump_bo(&out[(n - 1) % SLOTS], dump);
+        dump_bo(drawn_full[(n - 1) % SLOTS] ? &full[(n - 1) % SLOTS] : &out[(n - 1) % SLOTS], dump);
     else if (dump && dumped < dumps)
         fprintf(stderr, "dvvk-bench: %d of %d dumps written\n", dumped, dumps);
     if (output != DVVK_OUTPUT_DV) {
