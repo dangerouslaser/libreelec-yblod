@@ -62,6 +62,7 @@ A new patch takes the next free number in its range.
 | `yblod-engine/patches/kodi/kodi-9971-dv-output-mode-off-keeps-videos-off-the-engine.patch` | Dolby Vision: with Output mode Off no SDR or HDR10 video goes through the engine, whatever dvbridge.enginevideo or `KODI_ENGINE_VIDEO` says; the setting is greyed out then; string 45190 reworded | +20 / -11 |
 | `yblod-engine/patches/kodi/kodi-9972-dv-zoom-view-modes-and-picture-settings-in-the-engine.patch` | Dolby Vision: zoom, view modes, pixel ratio, vertical shift, brightness, contrast and the scaling method shown by the engine (dvvk_set_view) instead of sending an SDR or HDR10 video to Kodi's renderer; only a rotation still does; string 45190 reworded | +236 / -39 |
 | `yblod-engine/patches/kodi/kodi-9973-dv-a-change-of-tunnel-signal-commits-as-a-modeset.patch` | Dolby Vision: a picture that changes the tunnel's signal (format or HDR metadata) commits with ALLOW_MODESET; the first HDR10 picture after the startup signal's Dolby Vision frame was refused (errno 22) and shown 0.3 to 0.4 s late | +15 / -5 |
+| `yblod-engine/patches/kodi/kodi-9974-dv-sdr-videos-reach-the-engine-where-hdr-ones-are-converted.patch` | Dolby Vision: the SDR output's conversion of HDR10 or HLG videos, and HDR10 or HDR10+ to Dolby Vision, keep only the videos of their own transfer from the engine; an SDR video went to Kodi's renderer on an SDR display, with Kodi's HDR setting off or without HLG, with no log line | +7 / -3 |
 | `yblod/patches/kodi/kodi-9990-variable-refresh-rate.patch` | windowing: variable refresh rate (FreeSync) for refresh rate changes | +251 / -2 |
 
 The patches up to `kodi-9957` and `kodi-9990` add the 10538 lines and remove
@@ -75,7 +76,7 @@ written without touching the earlier files. `kodi-9909` and `kodi-9958` to
 9961 and 9962 a refused title and the video OSD's output choice, which
 took effect only with kodi-9967. `kodi-9910` and `kodi-9963` to `kodi-9968`
 came after 0.5.1, `kodi-9969` after 0.6.0, `kodi-9970` after 0.6.1,
-`kodi-9971` to `kodi-9973` after 0.6.2.
+`kodi-9971` to `kodi-9974` after 0.6.2.
 
 The three Dolby Vision patches of the SDR output change lines that 9950 to
 9957 added (132 of them); with them and 9909 the series was +11205 / -110
