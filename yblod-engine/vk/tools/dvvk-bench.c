@@ -46,6 +46,7 @@
  *                        frame; change: every pixel changes every frame (two
  *                        buffers alternating); rect: only a 256x256 square
  *                        changes every frame (focus, cursor)
+ *     --rect X,Y,W,H     rect's square instead (a seek bar: a wide, low one)
  *     --white NITS       overlay white (default 203)
  *     --flip             the overlay's rows stored bottom first and set with
  *                        DVVK_OVERLAY_FLIP_Y (Kodi's GUI framebuffer, read in
@@ -609,6 +610,7 @@ int main(int argc, char **argv)
     dvvk_hdr10plus_dovi_info h10p_shown = {0};
     unsigned dx = 0, dy = 0, dwid = 0, dhei = 0;
     const char *file = NULL, *overlay_path = NULL, *mode = "none", *dump = NULL;
+    unsigned rect_area[4] = {0, 0, 0, 0}; /* --rect (W 0: the default square) */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--frames") && i + 1 < argc)
             frames = atoi(argv[++i]);
@@ -673,6 +675,10 @@ int main(int argc, char **argv)
             overlay_from = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--mode") && i + 1 < argc)
             mode = argv[++i];
+        else if (!strcmp(argv[i], "--rect") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%u,%u,%u,%u", &rect_area[0], &rect_area[1], &rect_area[2], &rect_area[3]) != 4)
+                return fprintf(stderr, "dvvk-bench: --rect X,Y,W,H\n"), 2;
+        }
         else if (!strcmp(argv[i], "--white") && i + 1 < argc)
             white = atof(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc)
@@ -877,11 +883,13 @@ int main(int argc, char **argv)
                     a[i * 4 + c] = a[i * 4 + 3];
         memcpy(b, a, (size_t)W * H * 4);
         int rect = !strcmp(mode, "rect");
-        const unsigned rect_x = (unsigned)W * 15 / 32, rect_y = (unsigned)H * 5 / 54;
+        if (!rect_area[2])
+            rect_area[0] = (unsigned)W * 15 / 32, rect_area[1] = (unsigned)H * 5 / 54, rect_area[2] = rect_area[3] = 256;
+        const unsigned rect_x = rect_area[0], rect_y = rect_area[1];
         for (size_t i = 0; i < (size_t)W * H; i++) {
             unsigned x = (unsigned)(i % (size_t)W), y = (unsigned)(i / (size_t)W);
             /* (1800, 200 in a 3840x2160 canvas) */
-            if (rect && !(x >= rect_x && x < rect_x + 256 && y >= rect_y && y < rect_y + 256))
+            if (rect && !(x >= rect_x && x < rect_x + rect_area[2] && y >= rect_y && y < rect_y + rect_area[3]))
                 continue;
             uint8_t *p = b + i * 4;
             if (p[3] == 0)
@@ -1109,7 +1117,7 @@ int main(int argc, char **argv)
             /* rect: say where it changed (KWin's damage); change: nothing said
              * (everywhere) */
             if (!strcmp(mode, "rect") && n > 0) {
-                const uint32_t r[4] = {(uint32_t)W * 15 / 32, (uint32_t)H * 5 / 54, 256, 256};
+                const uint32_t r[4] = {rect_area[0], rect_area[1], rect_area[2], rect_area[3]};
                 dvvk_set_overlay_damage(e, r, 1);
             }
             dvvk_dmabuf db = {.width = W, .height = H, .format = fp16 ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ARGB8888, .modifier = DRM_FORMAT_MOD_LINEAR,
