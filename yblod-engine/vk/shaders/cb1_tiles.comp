@@ -36,12 +36,14 @@ void main()
         return;   // uniform per workgroup
     uvec2 base = tile * 32u + gl_LocalInvocationID.xy * 2u;
     bool covered = false;
-    for (uint j = 0u; j < 2u; j++)
-        for (uint i = 0u; i < 2u; i++) {
-            uvec2 p = base + uvec2(i, j);
-            if (p.x < w && p.y < h && texelFetch(shell, ivec2(p.x, flip != 0u ? h - 1u - p.y : p.y), 0).a > 0.0)
-                covered = true;
-        }
+    // The canvas's sides are multiples of 4 (canvas_valid): a 2x2 block is
+    // wholly inside it or outside. Its four alphas in one gather: their rows
+    // are adjacent either way up, and the block's centre selects exactly them.
+    if (base.x < w && base.y < h) {
+        uint row = flip != 0u ? h - 2u - base.y : base.y;
+        vec4 a = textureGather(shell, vec2(float(base.x + 1u) / float(w), float(row + 1u) / float(h)), 3);
+        covered = any(greaterThan(a, vec4(0.0)));
+    }
     if (covered)
         atomicOr(any_alpha, 1u);
     barrier();
